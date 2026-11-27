@@ -1,34 +1,40 @@
-/* Aurora Ridge — page shell. The game canvas is fixed at 1280x720 and
-   centred on a dark dawn backdrop; nothing else on the page competes
-   with it. No external fonts, no remote assets. The canvas keeps its
-   exact 1280x720 backing store so screenshots are pixel-exact. */
+/* Aurora Ridge — page chrome around the 1280x720 game canvas. */
 html, body {
   margin: 0;
   padding: 0;
+  background: #0d0418;
   height: 100%;
-  overflow: hidden;
-  background: #10141f;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-body {
+
+#wrap {
+  min-height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  background: radial-gradient(ellipse at 50% 30%, #2c0a4a 0%, #0d0418 70%);
 }
+
 #game {
   width: 1280px;
   height: 720px;
   max-width: 100vw;
-  max-height: 100vh;
+  max-height: calc(100vh - 44px);
   display: block;
-  background: #263460;
-  touch-action: none;
+  background: #150829;
+  box-shadow: 0 0 60px rgba(120, 60, 200, 0.45), 0 0 4px rgba(125, 249, 255, 0.5);
 }
-/* Read aloud, never shown: the status line screen readers announce. */
+
+#game:focus {
+  outline: 2px solid rgba(125, 249, 255, 0.7);
+  outline-offset: 2px;
+}
+
 #status {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
+  color: #9be8ff;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  padding: 10px 0 6px;
+  text-align: center;
 }

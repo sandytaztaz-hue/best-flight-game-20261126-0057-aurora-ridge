@@ -1,97 +1,94 @@
-// Aurora Ridge — bootstrap. Pure 2D canvas: no WebGL context is ever
-// requested, so a browser without WebGL loads the game exactly the same
-// way as one with it. All errors are caught at the boundary; the page
-// never goes blank and never throws an uncaught error.
-import { Game } from './game.js';
-import { stageShot, drawStaged } from './shots.js';
+// Aurora Ridge — main.js: boot, game loop, input wiring, error guard.
+// The game is a pure 2D canvas renderer: it never asks for WebGL, so it
+// cannot throw when WebGL is unavailable. Any unexpected error is caught
+// and shown on the page instead of killing the game.
+'use strict';
 
-const canvas = document.getElementById('game');
-const statusEl = document.getElementById('status');
-let game = null;
+(function () {
+  var canvas = document.getElementById('game');
+  var statusEl = document.getElementById('status');
 
-function setStatus(text) {
-  try { if (statusEl) statusEl.textContent = text; } catch (e) { /* never throw */ }
-}
-
-function resize() {
-  try {
-    canvas.width = 1280;
-    canvas.height = 720;
-  } catch (e) { /* never throw */ }
-}
-
-function boot() {
-  try {
-    resize();
-    game = new Game(canvas);
-    // Test/verification handle: lets a headless playtest read the live
-    // ring log, screen and grade (keyboard still drives the flight).
-    window.__aurora = game;
-    const params = new URLSearchParams(window.location.search);
-    const shot = params.get('shot');
-    if (shot) {
-      const n = parseInt(shot, 10);
-      if (n >= 1 && n <= 4) {
-        stageShot(game, n);
-        setStatus('Aurora Ridge staged shot ' + n);
-        drawStaged(game);
-        return; // frozen tableau: no loop, no simulation
-      }
-    }
-    setStatus('Aurora Ridge — Dawn Valley Ring Run');
-    // Keyboard + mouse input. Every handler is guarded so input can never
-    // throw an uncaught error into the page.
-    window.addEventListener('keydown', (e) => {
-      try {
-        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-        game.keyDown(e.code);
-      } catch (err) { /* never throw from input */ }
-    });
-    window.addEventListener('keyup', (e) => { try { game.keyUp(e.code); } catch (err) { /* never throw */ } });
-    canvas.addEventListener('click', (e) => {
-      try {
-        const r = canvas.getBoundingClientRect();
-        game.click((e.clientX - r.left) * 1280 / r.width, (e.clientY - r.top) * 720 / r.height);
-      } catch (err) { /* never throw */ }
-    });
-    let last = performance.now();
-    const loop = (now) => {
-      try {
-        const dt = Math.min(0.05, (now - last) / 1000);
-        last = now;
-        if (!game.frozen) game.step(dt);
-        game.draw();
-      } catch (err) {
-        // Render fallback: keep the page alive, never throw.
-        try {
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = '#141a28'; ctx.fillRect(0, 0, 1280, 720);
-          ctx.fillStyle = '#ffe9b8'; ctx.font = 'bold 28px Arial, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText('AURORA RIDGE — Dawn Valley Ring Run', 640, 350);
-          ctx.font = '16px Arial, sans-serif';
-          ctx.fillText('Press 1, 2 or 3 to choose a run, then Enter to fly.', 640, 390);
-        } catch (e2) { /* never throw */ }
-      }
-      requestAnimationFrame(loop);
-    };
-    requestAnimationFrame(loop);
-  } catch (err) {
-    // Last-resort fallback view: the page stays alive with no exception.
-    try {
-      document.body.style.background = '#141a28';
-      const div = document.createElement('div');
-      div.style.cssText = 'color:#ffe9b8;font:28px Arial,sans-serif;text-align:center;padding-top:300px';
-      div.textContent = 'AURORA RIDGE — Dawn Valley Ring Run';
-      document.body.appendChild(div);
-    } catch (e2) { /* never throw */ }
+  function showStatus(msg) {
+    if (statusEl) statusEl.textContent = msg;
   }
-}
 
-window.addEventListener('error', (e) => {
-  try { setStatus('Aurora Ridge is running in fallback view.'); } catch (err) { /* never throw */ }
-  e.preventDefault();
-});
+  // Global error guard: record the error visibly, never let it kill the page.
+  window.addEventListener('error', function (e) {
+    showStatus('Recovered from an error: ' + (e.message || 'unknown') + ' — the game keeps running.');
+    if (window.__AR && window.__AR.errors) window.__AR.errors.push(String(e.message || e.error));
+    return true;
+  });
 
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-else boot();
+  var game = null;
+  try {
+    game = new AR.Game(canvas);
+  } catch (err) {
+    showStatus('The game could not start: ' + err.message);
+    window.__AR = { started: false, errors: [String(err && err.message)] };
+    return;
+  }
+
+  // Staged screenshot scenes: ?shot=1..4 freezes the simulation.
+  var params = new URLSearchParams(window.location.search);
+  var shot = parseInt(params.get('shot') || '0', 10);
+  if (shot >= 1 && shot <= 4) {
+    try {
+      AR.applyShot(game, shot);
+      showStatus('Staged scene ' + shot + ' — Aurora Ridge');
+    } catch (err) {
+      showStatus('Staging failed: ' + err.message);
+    }
+  } else {
+    game.toTitle();
+  }
+
+  // Expose a small probe surface for automated playtests (read-only state).
+  window.__AR = {
+    started: true,
+    errors: [],
+    game: game,
+    shot: shot,
+    state: function () {
+      return {
+        screen: game.screen, view: game.view,
+        score: game.jet.score, ringsPassed: game.jet.ringsPassed,
+        ringIndex: game.jet.ringIndex, fuel: game.jet.fuel,
+        grade: game.grade, log: game.jet.log.slice(),
+        x: game.jet.x, y: game.jet.y, z: game.jet.z,
+        heading: game.jet.heading, speed: game.jet.speed
+      };
+    }
+  };
+
+  // Input wiring.
+  window.addEventListener('keydown', function (e) {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].indexOf(e.code) >= 0) {
+      e.preventDefault();
+    }
+    try { game.keyDown(e.code); } catch (err) { showStatus('Input error: ' + err.message); }
+  });
+  window.addEventListener('keyup', function (e) {
+    try { game.keyUp(e.code); } catch (err) { /* ignore */ }
+  });
+  canvas.addEventListener('click', function () {
+    try { game.audio.ensure(); } catch (err) { /* ignore */ }
+  });
+
+  // Main loop: fixed clamp on dt, draw every frame.
+  var last = performance.now();
+  function frame(now) {
+    var dt = (now - last) / 1000;
+    last = now;
+    try {
+      if (game.staged) game.radioTimer = 999; // keep the staged radio line up
+      game.update(dt);
+      game.draw();
+    } catch (err) {
+      showStatus('Frame error (recovered): ' + err.message);
+      if (window.__AR && window.__AR.errors) window.__AR.errors.push(String(err.message));
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  showStatus('Aurora Ridge — Dawn Valley Ring Run');
+})();

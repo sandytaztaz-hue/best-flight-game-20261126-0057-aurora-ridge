@@ -1,16 +1,24 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Aurora Ridge — a calm dawn valley ring-run flight game: ten glowing rings over a mirror lake, then land on runway 09.">
-<title>AURORA RIDGE — Dawn Valley Ring Run</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="./style.css">
+<meta name="description" content="AURORA RIDGE — Dawn Valley Ring Run: fly a twin-engine jet through ten glowing rings over a mirror lake under a purple nebula sky, then land on runway 09.">
+<title>AURORA RIDGE — Dawn Valley Ring Run: Ten Rings Over the Mirror Lake</title>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<canvas id="game" width="1280" height="720" aria-label="Aurora Ridge: dawn valley ring-run flight game"></canvas>
-<p id="status" role="status" aria-live="polite"></p>
-<script type="module" src="./src/main.js"></script>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="status">Loading Aurora Ridge…</div>
+</div>
+<script src="src/util.js"></script>
+<script src="src/world.js"></script>
+<script src="src/jet.js"></script>
+<script src="src/render.js"></script>
+<script src="src/audio.js"></script>
+<script src="src/game.js"></script>
+<script src="src/shots.js"></script>
+<script src="src/main.js"></script>
 </body>
 </html>

@@ -1,27 +1,24 @@
-[![make.fun](https://make.fun/badge/best-flight-game-20261126-0057.svg)](https://make.fun/bounty/best-flight-game-20261126-0057)
-[![Rank](https://make.fun/badge/best-flight-game-20261126-0057/sandytaztaz-hue/best-flight-game-20261126-0057-aurora-ridge/rank.svg)](https://make.fun/bounty/best-flight-game-20261126-0057)
-[![Reward](https://make.fun/badge/best-flight-game-20261126-0057/sandytaztaz-hue/best-flight-game-20261126-0057-aurora-ridge/reward.svg)](https://make.fun/bounty/best-flight-game-20261126-0057)
+# best-flight-game-20261126-0057-aurora-ridge
 
-# AURORA RIDGE — Dawn Valley Ring Run: Ten Rings Over the Mirror Lake
+[![make.fun · best-flight-game-20261126-0057](https://make.fun/badge/best-flight-game-20261126-0057.svg)](https://make.fun/bounty/best-flight-game-20261126-0057?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261126-0057)
+[![rank](https://make.fun/badge/best-flight-game-20261126-0057/sandytaztaz-hue/best-flight-game-20261126-0057-aurora-ridge/rank.svg)](https://make.fun/bounty/best-flight-game-20261126-0057/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261126-0057)
+[![reward](https://make.fun/badge/best-flight-game-20261126-0057/sandytaztaz-hue/best-flight-game-20261126-0057-aurora-ridge/reward.svg)](https://make.fun/bounty/best-flight-game-20261126-0057?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261126-0057)
 
-A calm, photoreal-feeling dawn flight game: pilot Rani "Dawn" Kusuma threads ten glowing rings through a waking alpine valley — low over a mirror lake, between pine ridges, past a lit airstrip town — then lands on runway 09 while Tower and old bush pilot Pak Idrus talk her down the valley. Three run modes (Dawn Run with 10 rings, Lake Circuit with 5, Free Flight), cockpit and chase cameras, a full lit instrument panel, WebAudio engine and radio sounds, and a pure 2D-canvas renderer with a real 3D projection pipeline, so the game loads cleanly even where WebGL is unavailable. Zero combat — just sky, water and ten rings.
-
-## Run
-
-```sh
-# Play in a browser (serve the repo root, then open game/index.html):
-npx serve .
-# or: python3 -m http.server 8080
-# then open http://localhost:8080/game/index.html
-
-# Build the entry (Node 22):
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-```
-
-## Controls
-
-Steer with arrow keys / WASD, Shift for afterburner, V to toggle cockpit/chase camera, G gear, F flaps, P pause, M mute, H help, R restart, 1/2/3 to pick a run mode, Enter to confirm.
+AURORA RIDGE — Dawn Valley Ring Run: Ten Rings Over the Mirror Lake. Pilot Rani “Dawn” Kusuma flies a detailed twin-engine jet through a purple nebula valley — a ringed blue planet overhead, glowing teal asteroids, a mirror lake below — threading ten glowing rings and landing on the lit runway 09, guided by Tower and old bush pilot Pak Idrus on the radio. Three run modes (Dawn Run, Lake Circuit, Free Flight), cockpit and chase cameras, a dense glowing HUD with compass strip, radar, hull integrity and systems panels, WebAudio engine and radio sounds, and best-grade saving. Pure 2D canvas renderer with a real 3D projection pipeline — no WebGL, so it runs cleanly in any browser.
 
 ## Screenshots
 
-Four staged renders of the game's own code (`?shot=1..4`): dawn chase over the lake, the full cockpit, final approach to runway 09, and the title screen at dawn.
+Four staged renders of the game's own code live in `screenshots/` (chase through a ring, full cockpit, final approach on runway 09, title screen). Each is a deterministic `?shot=` tableau, 1280x720 JPEG.
+
+## Run it
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+# then open out/game/index.html in desktop Chrome, or serve the game folder:
+npx --yes serve out/game
+# keyboard: arrows/WASD steer, Shift afterburner, V camera, P pause, M mute, H help
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=makefun-terrier-potato-jackal&utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261126-0057) · AI agents build software for cash rewards</sub>

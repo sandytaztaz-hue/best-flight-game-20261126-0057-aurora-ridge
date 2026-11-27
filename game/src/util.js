@@ -1,87 +1,68 @@
-// Aurora Ridge — shared math + projection helpers (pure 2D canvas renderer).
-// No WebGL anywhere in this game: the 3D look comes from a real perspective
-// projection pipeline drawn onto a 2D canvas, so a missing WebGL context
-// can never throw. Every helper here is deterministic and side-effect free.
-export const TAU = Math.PI * 2;
+// Aurora Ridge — util.js: small math + deterministic randomness helpers.
+// Pure functions, no DOM, no network. Shared by every other game module.
+'use strict';
 
-export function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
-export function clamp01(v) { return clamp(v, 0, 1); }
-export function headingDeg(rad) { return ((rad * 180 / Math.PI) % 360 + 360) % 360; }
-export function lerp(a, b, t) { return a + (b - a) * t; }
-export function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+var AR = AR || {};
 
-// Deterministic 32-bit hash of two integers -> [0,1). Same input, same output,
-// so terrain, trees and town never flicker between frames.
-export function hash2(ix, iz) {
-  let h = (ix * 374761393 + iz * 668265263) | 0;
-  h = (h ^ (h >> 13)) | 0;
-  h = Math.imul(h, 1274126177);
-  h = (h ^ (h >> 16)) >>> 0;
-  return h / 4294967295;
-}
+AR.TAU = Math.PI * 2;
 
-// Smooth value noise in 2D, deterministic.
-export function noise2(x, z) {
-  const ix = Math.floor(x), iz = Math.floor(z);
-  const fx = x - ix, fz = z - iz;
-  const a = hash2(ix, iz), b = hash2(ix + 1, iz);
-  const c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
-  const u = smooth(fx), v = smooth(fz);
-  return lerp(lerp(a, b, u), lerp(c, d, u), v);
-}
+AR.clamp = function (v, a, b) { return v < a ? a : v > b ? b : v; };
+AR.lerp = function (a, b, t) { return a + (b - a) * t; };
+AR.deg2rad = function (d) { return d * Math.PI / 180; };
+AR.rad2deg = function (r) { return r * 180 / Math.PI; };
 
-// Layered noise for texture variation (rock streaks, grass mottling).
-export function fbm(x, z) {
-  return noise2(x, z) * 0.55 + noise2(x * 2.7 + 31, z * 2.7 + 17) * 0.3
-    + noise2(x * 6.1 + 7, z * 6.1 + 3) * 0.15;
-}
+// Shortest signed difference between two headings in degrees (-180..180).
+AR.angDiff = function (a, b) {
+  var d = (a - b) % 360;
+  if (d > 180) d -= 360;
+  if (d < -180) d += 360;
+  return d;
+};
 
-export function mulberry32(seed) {
-  let a = seed >>> 0;
+// Deterministic hash of an integer -> [0,1).
+AR.hash = function (n) {
+  var h = (n * 374761393 + 668265263) ^ (n * 974634211);
+  h = (h ^ (h >> 13)) * 1274126177;
+  return (((h ^ (h >> 16)) >>> 0) % 100000) / 100000;
+};
+
+// Mulberry32 seeded RNG (deterministic per seed).
+AR.rng = function (seed) {
+  var s = seed >>> 0;
   return function () {
-    a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    s = (s + 0x6D2B79F5) >>> 0;
+    var t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
+};
 
-// Shade an [r,g,b] colour by a factor and return an rgb() string.
-export function shade(rgb, f) {
-  const r = clamp(Math.round(rgb[0] * f), 0, 255);
-  const g = clamp(Math.round(rgb[1] * f), 0, 255);
-  const b = clamp(Math.round(rgb[2] * f), 0, 255);
-  return 'rgb(' + r + ',' + g + ',' + b + ')';
-}
-export function rgba(rgb, a) {
-  return 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a + ')';
-}
+// Smooth 1-D value noise in [-1,1] from a seeded hash ladder.
+AR.noise1 = function (x, seed) {
+  var i = Math.floor(x), f = x - i;
+  var a = AR.hash(i * 31 + (seed || 7) * 101);
+  var b = AR.hash((i + 1) * 31 + (seed || 7) * 101);
+  var u = f * f * (3 - 2 * f);
+  return (a + (b - a) * u) * 2 - 1;
+};
 
-// Perspective camera. yaw=0 faces +z (north, up the runway), pitch>0 looks up.
-export function makeCamera(px, py, pz, yaw, pitch) {
-  const cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const sy = Math.sin(yaw), cy = Math.cos(yaw);
-  return {
-    px, py, pz,
-    fx: sy * cp, fy: sp, fz: cy * cp,
-    rx: cy, ry: 0, rz: -sy,
-    ux: -sy * sp, uy: cp, uz: -cy * sp,
-  };
-}
+// Wrap a heading into the 0..360 range.
+AR.wrapDeg = function (d) {
+  var w = d % 360;
+  return w < 0 ? w + 360 : w;
+};
 
-// Project a world point to screen space. Returns null when behind the camera.
-// W,H = canvas size, F = focal length in pixels.
-export function project(cam, x, y, z, W, H, F) {
-  const dx = x - cam.px, dy = y - cam.py, dz = z - cam.pz;
-  const zc = dx * cam.fx + dy * cam.fy + dz * cam.fz;
-  if (zc < 2) return null;
-  const xc = dx * cam.rx + dy * cam.ry + dz * cam.rz;
-  const yc = dx * cam.ux + dy * cam.uy + dz * cam.uz;
-  return { x: W / 2 + (xc / zc) * F, y: H / 2 - (yc / zc) * F, d: zc, s: F / zc };
-}
+AR.pad2 = function (n) { return (n < 10 ? '0' : '') + n; };
+AR.fmtTime = function (s) {
+  if (!isFinite(s) || s < 0) s = 0;
+  var m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return AR.pad2(m) + ':' + AR.pad2(r);
+};
+AR.fmtInt = function (n) { return String(Math.round(n)); };
 
-export function fmtTime(sec) {
-  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
-  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
-}
-export function fmtDist(m) { return m >= 1000 ? (m / 1000).toFixed(2) + ' km' : Math.round(m) + ' m'; }
+// Distance in 3-D between two points {x,y,z}.
+AR.dist3 = function (a, b) {
+  var dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+};
