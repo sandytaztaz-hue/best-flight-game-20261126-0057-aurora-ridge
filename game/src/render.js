@@ -1,434 +1,574 @@
-/* render.js — hand-written raw WebGL1 renderer for AURORA RIDGE, plus a 2D
-   fallback that keeps the page alive (zero errors) when WebGL is unavailable.
-   Any failure in GL setup (no context, bad shader, bad program) degrades to
-   the 2D view instead of throwing. Nothing in this file throws. */
+// render.js — Aurora Ridge renderer: raw WebGL1 valley + 2D fallback.
+// Written fresh from the prose brief. Sky is a 2D gradient + soft radial
+// cloud puffs ONLY — no rectangular haze quads anywhere. If WebGL (or a
+// shader) fails, the game falls back to a full 2D scene: never a throw.
 'use strict';
 
-var Renderer = (function () {
-  var VS = [
-    'attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCol;',
-    'uniform mat4 uProj; uniform mat4 uView; uniform mat4 uModel; uniform mat3 uNorMat;',
-    'varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vDist;',
-    'void main(){',
-    '  vec4 wp = uModel * vec4(aPos, 1.0);',
-    '  vWorld = wp.xyz;',
-    '  vNor = uNorMat * aNor;',
-    '  vCol = aCol;',
-    '  vec4 vp = uView * wp;',
-    '  vDist = -vp.z;',
-    '  gl_Position = uProj * vp;',
-    '}',
-  ].join('\n');
-  var FS = [
-    'precision mediump float;',
-    'varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vDist;',
-    'uniform vec3 uSun; uniform vec3 uFogCol; uniform float uFogNear; uniform float uFogFar;',
-    'uniform float uShade; uniform float uAlpha; uniform float uTime; uniform float uPulse;',
-    'uniform vec3 uTint; uniform vec3 uCam;',
-    'void main(){',
-    '  vec3 col = vCol * uTint;',
-    '  if (uShade < 0.5) {',
-    /* lit */
-    '    vec3 n = normalize(vNor);',
-    '    float diff = max(dot(n, uSun), 0.0);',
-    '    col = vCol * uTint * (0.42 + 0.75 * diff);',
-    '    col += vec3(1.0, 0.55, 0.25) * pow(max(dot(n, uSun), 0.0), 6.0) * 0.18;',
-    '  } else if (uShade > 1.5 && uShade < 2.5) {',
-    /* water: sun glitter + ripple + warm dawn sheen + sky mirror at grazing angles */
-    '    vec3 n = normalize(vNor + vec3(sin(vWorld.x * 0.35 + uTime * 1.4) * 0.06, 0.0, cos(vWorld.z * 0.3 + uTime * 1.1) * 0.06));',
-    '    float diff = max(dot(n, uSun), 0.0);',
-    '    vec3 hv = normalize(uSun + vec3(0.0, 0.35, 0.0));',
-    '    float spec = pow(max(dot(n, hv), 0.0), 12.0);',
-    '    col = vCol * (0.6 + 0.55 * diff) + vec3(1.0, 0.8, 0.5) * spec * 0.9;',
-    '    col += vec3(1.0, 0.6, 0.3) * pow(diff, 3.0) * 0.3;',
-    '    vec3 vdir = normalize(uCam - vWorld);',
-    '    float fres = pow(1.0 - max(dot(vdir, n), 0.0), 3.0);',
-    '    col = mix(col, vec3(1.0, 0.62, 0.34), fres * 0.55);',
-    '  } else if (uShade > 2.5) {',
-    /* sky: vertex colour as-is */
-    '    gl_FragColor = vec4(vCol * uPulse, uAlpha);',
-    '    return;',
-    '  }',
-    '  if (uShade < 2.5) {',
-    '    float f = clamp((vDist - uFogNear) / (uFogFar - uFogNear), 0.0, 1.0);',
-    '    col = mix(col, uFogCol, f * 0.85);',
-    '  }',
-    '  gl_FragColor = vec4(col * uPulse, uAlpha);',
-    '}',
-  ].join('\n');
+var VERT_SRC = [
+  'attribute vec3 aPos; attribute vec3 aCol; attribute float aMode;',
+  'uniform mat4 uMVP; uniform mat4 uModel;',
+  'varying vec3 vCol; varying vec3 vWorld; varying float vMode; varying float vDist;',
+  'void main(){',
+  '  vec4 w = uModel * vec4(aPos, 1.0);',
+  '  vWorld = w.xyz; vCol = aCol; vMode = aMode;',
+  '  vec4 v = uMVP * w;',
+  '  vDist = -v.z;',
+  '  gl_Position = v;',
+  '}'
+].join('\n');
 
-  var FOG_COL = [0.62, 0.55, 0.62];
+var FRAG_SRC = [
+  'precision mediump float;',
+  'varying vec3 vCol; varying vec3 vWorld; varying float vMode; varying float vDist;',
+  'uniform float uTime; uniform vec3 uHaze; uniform vec3 uSunDir;',
+  'float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }',
+  'float noise(vec2 p){',
+  '  vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);',
+  '  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),',
+  '             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);',
+  '}',
+  'void main(){',
+  '  vec3 col = vCol;',
+  '  if (vMode < 0.5) {',
+  // terrain: fine speckle + rock striations (vertical banding on cliffs)
+  '    float n = noise(vWorld.xz * 0.35) * 0.6 + noise(vWorld.xz * 1.7) * 0.4;',
+  '    col *= 0.9 + 0.2 * n;',
+  '    float rock = smoothstep(0.45, 0.75, vCol.r - vCol.g);',
+  '    float stri = sin(vWorld.y * 1.6 + noise(vWorld.xz * 0.08) * 9.0);',
+  '    col *= 1.0 - 0.16 * rock * smoothstep(0.2, 0.9, stri);',
+  '  } else if (vMode < 1.5) {',
+  // water: animated ripple shimmer + sun-glitter path toward the dawn sun
+  '    float r = noise(vWorld.xz * 0.22 + vec2(uTime * 0.05, uTime * 0.03));',
+  '    float r2 = noise(vWorld.xz * 0.9 - vec2(uTime * 0.08, 0.0));',
+  '    col *= 0.92 + 0.22 * r + 0.08 * r2;',
+  '    float glitter = pow(max(0.0, 1.0 - abs(vWorld.x + 40.0) / 260.0), 2.0);',
+  '    col += vec3(1.0, 0.75, 0.45) * glitter * (0.18 + 0.35 * r2);',
+  // shore foam: bright noise where the lake meets the sand
+  '    float shore = smoothstep(255.0, 282.0, abs(vWorld.x));',
+  '    col = mix(col, vec3(0.92, 0.95, 0.95), shore * (0.25 + 0.5 * r));',
+  '  }',
+  // smooth vertical-gradient haze with distance — never a quad
+  '  float fog = 1.0 - exp(-vDist * 0.0011);',
+  '  if (vMode > 1.5) fog *= 0.35;',
+  '  col = mix(col, uHaze, clamp(fog, 0.0, 1.0));',
+  '  gl_FragColor = vec4(col, 1.0);',
+  '}'
+].join('\n');
 
-  function makeBuf(gl, data, target) {
-    var b = gl.createBuffer();
-    gl.bindBuffer(target, b);
-    gl.bufferData(target, data, gl.STATIC_DRAW);
-    return b;
+function compileShader(gl, type, src) {
+  var s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    var log = gl.getShaderInfoLog(s) || 'shader compile failed';
+    gl.deleteShader(s);
+    throw new Error(log);
   }
+  return s;
+}
 
-  function Renderer() {
-    this.mode = 'none';
-    this.gl = null;
-    this.meshes = {};
-    this.billboard = null;
-    this.proj = mat4Identity();
-    this.view = mat4Identity();
+function makeMesh(gl, pos, col, mode, idx) {
+  var vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  var n = pos.length / 3;
+  var data = new Float32Array(n * 7);
+  for (var i = 0; i < n; i++) {
+    data[i * 7] = pos[i * 3]; data[i * 7 + 1] = pos[i * 3 + 1]; data[i * 7 + 2] = pos[i * 3 + 2];
+    data[i * 7 + 3] = col[i * 3]; data[i * 7 + 4] = col[i * 3 + 1]; data[i * 7 + 5] = col[i * 3 + 2];
+    data[i * 7 + 6] = mode;
   }
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  var ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  return { vbo: vbo, ibo: ibo, count: idx.length };
+}
 
-  Renderer.prototype.init = function (glCanvas, fbCanvas) {
-    this.fb = fbCanvas;
-    this.fctx = null;
-    try {
-      var gl = glCanvas.getContext('webgl', { antialias: true, alpha: false }) ||
-               glCanvas.getContext('experimental-webgl', { antialias: true, alpha: false });
-      if (!gl) { this.startFallback(); return false; }
-      /* All meshes use 32-bit indices (terrain has >65k vertices): WebGL1
-         needs OES_element_index_uint for UNSIGNED_INT draws. Without it every
-         draw silently fails and the frame stays the clear colour. */
-      if (!gl.getExtension('OES_element_index_uint')) { this.startFallback(); return false; }
-      var vs = this.compile(gl, gl.VERTEX_SHADER, VS);
-      var fs = this.compile(gl, gl.FRAGMENT_SHADER, FS);
-      if (!vs || !fs) { this.startFallback(); return false; }
-      var prog = gl.createProgram();
-      gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { this.startFallback(); return false; }
-      gl.useProgram(prog);
-      this.gl = gl; this.prog = prog;
-      this.loc = {
-        aPos: gl.getAttribLocation(prog, 'aPos'),
-        aNor: gl.getAttribLocation(prog, 'aNor'),
-        aCol: gl.getAttribLocation(prog, 'aCol'),
-        uProj: gl.getUniformLocation(prog, 'uProj'),
-        uView: gl.getUniformLocation(prog, 'uView'),
-        uModel: gl.getUniformLocation(prog, 'uModel'),
-        uNorMat: gl.getUniformLocation(prog, 'uNorMat'),
-        uSun: gl.getUniformLocation(prog, 'uSun'),
-        uFogCol: gl.getUniformLocation(prog, 'uFogCol'),
-        uFogNear: gl.getUniformLocation(prog, 'uFogNear'),
-        uFogFar: gl.getUniformLocation(prog, 'uFogFar'),
-        uShade: gl.getUniformLocation(prog, 'uShade'),
-        uAlpha: gl.getUniformLocation(prog, 'uAlpha'),
-        uTime: gl.getUniformLocation(prog, 'uTime'),
-        uPulse: gl.getUniformLocation(prog, 'uPulse'),
-        uTint: gl.getUniformLocation(prog, 'uTint'),
-        uCam: gl.getUniformLocation(prog, 'uCam'),
-      };
-      gl.enable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.clearColor(0.32, 0.3, 0.48, 1);
-      this.mode = 'gl';
-      return true;
-    } catch (e) {
-      this.startFallback();
-      return false;
-    }
-  };
+// Mesh builder: collects triangles with per-vertex colour + mode.
+function MeshBuilder() { this.P = []; this.C = []; this.I = []; }
+MeshBuilder.prototype.quad = function (a, b, c, d, col, mode) {
+  var base = this.P.length / 3, self = this;
+  [a, b, c, d].forEach(function (p) { self.P.push(p[0], p[1], p[2]); self.C.push(col[0], col[1], col[2]); });
+  this.I.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  return this;
+};
+MeshBuilder.prototype.tri = function (a, b, c, col, mode) {
+  var base = this.P.length / 3, self = this;
+  [a, b, c].forEach(function (p) { self.P.push(p[0], p[1], p[2]); self.C.push(col[0], col[1], col[2]); });
+  this.I.push(base, base + 1, base + 2);
+  return this;
+};
+MeshBuilder.prototype.build = function (gl, mode) {
+  var m = makeMesh(gl, this.P, this.C, mode, new Uint16Array(this.I));
+  return m;
+};
 
-  Renderer.prototype.compile = function (gl, type, src) {
-    var sh = gl.createShader(type);
-    if (!sh) return null;
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
-    return sh;
-  };
+function terrainColor(x, z, h, sl) {
+  // Sand shore at the waterline, grass low, forest floor, rock high, snow
+  // with a wind-blown (noisy) edge on the peaks.
+  var n = fbm2(x * 0.05, z * 0.05, 3);
+  var n2 = fbm2(x * 0.15 + 9, z * 0.15, 2);
+  var snowLine = 150 + (n - 0.5) * 55;
+  if (h > snowLine) {
+    var s = 0.88 + n2 * 0.1;
+    return [s, s * 0.97, s * 0.99];
+  }
+  if (sl > 0.55 || h > 110) {
+    // Craggy rock: warm grey-brown, striated in the shader.
+    var r = 0.42 + n2 * 0.16;
+    return [r, r * 0.88, r * 0.78];
+  }
+  if (h < 3.5) return [0.78, 0.72, 0.55]; // sand shore
+  if (h < 14) return [0.42 + n * 0.1, 0.5 + n * 0.1, 0.28]; // meadow grass
+  // Forest floor: darker, textured green under the canopy.
+  var forest = fbm2(x * 0.03 + 4, z * 0.03, 3);
+  if (forest > 0.45) return [0.13 + n * 0.05, 0.24 + n * 0.06, 0.12];
+  return [0.3 + n * 0.12, 0.42 + n * 0.1, 0.2];
+}
 
-  Renderer.prototype.startFallback = function () {
-    this.mode = '2d';
-    this.gl = null;
-    try {
-      this.fctx = this.fb.getContext('2d');
-      this.fb.hidden = false;
-    } catch (e) { this.fctx = null; }
-  };
+function Renderer(skyCanvas, glCanvas) {
+  this.sky = skyCanvas;
+  this.glCanvas = glCanvas;
+  this.glOK = false;
+  this.gl = null;
+  this.time = 0;
+  try { this.initGL(); } catch (e) { this.glOK = false; this.gl = null; }
+}
 
-  Renderer.prototype.addMesh = function (name, data) {
-    if (this.mode !== 'gl' || !data) return;
-    var gl = this.gl;
-    try {
-      this.meshes[name] = {
-        pos: makeBuf(gl, data.positions, gl.ARRAY_BUFFER),
-        nor: makeBuf(gl, data.normals, gl.ARRAY_BUFFER),
-        col: makeBuf(gl, data.colors, gl.ARRAY_BUFFER),
-        idx: makeBuf(gl, data.indices, gl.ELEMENT_ARRAY_BUFFER),
-        count: data.indices.length,
-      };
-    } catch (e) { /* a bad mesh must not kill the frame; skip it */ }
-  };
+Renderer.prototype.initGL = function () {
+  var gl = null;
+  try {
+    gl = this.glCanvas.getContext('webgl', { alpha: true, antialias: true, preserveDrawingBuffer: true }) ||
+         this.glCanvas.getContext('experimental-webgl', { alpha: true, antialias: true, preserveDrawingBuffer: true });
+  } catch (e) { gl = null; }
+  if (!gl) throw new Error('no webgl context');
+  var vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+  var fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+  var prog = gl.createProgram();
+  gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('program link failed');
+  gl.useProgram(prog);
+  this.gl = gl; this.prog = prog;
+  this.aPos = gl.getAttribLocation(prog, 'aPos');
+  this.aCol = gl.getAttribLocation(prog, 'aCol');
+  this.aMode = gl.getAttribLocation(prog, 'aMode');
+  this.uMVP = gl.getUniformLocation(prog, 'uMVP');
+  this.uModel = gl.getUniformLocation(prog, 'uModel');
+  this.uTime = gl.getUniformLocation(prog, 'uTime');
+  this.uHaze = gl.getUniformLocation(prog, 'uHaze');
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(0, 0, 0, 0);
+  this.buildStaticMeshes();
+  this.jetMesh = (function () {
+    var m = buildJetMesh();
+    return makeMesh(gl, Array.prototype.slice.call(m.positions), Array.prototype.slice.call(m.colors), 0, m.indices);
+  })();
+  this.ringMeshes = this.buildRings();
+  this.glowTex = this.makeGlowTexture();
+  this.glOK = true;
+};
 
-  Renderer.prototype.buildAll = function () {
-    if (this.mode !== 'gl') return;
-    try {
-      this.addMesh('terrain', WORLD.buildTerrain());
-      this.addMesh('water', WORLD.buildWater());
-      this.addMesh('river', WORLD.buildRiver());
-      this.addMesh('trees', WORLD.buildTrees());
-      var town = WORLD.buildTown();
-      this.addMesh('town', town.solid);
-      this.addMesh('townGlow', town.glow);
-      this.addMesh('runway', WORLD.buildRunway());
-      this.addMesh('runwayLights', WORLD.buildRunwayLights());
-      this.addMesh('ring', WORLD.buildRingMesh(13, 0.9));
-      this.addMesh('sky', WORLD.buildSky());
-      var bb = WORLD.buildBillboards();
-      this.billboards = bb;
-      this.addMesh('spires', WORLD.buildSpires());
-      var jet = JET.buildJet();
-      this.addMesh('jet', jet.solid);
-      this.addMesh('jetGlow', jet.glow);
-      /* 1x1 quad for the sun disc and for camera-facing billboards */
-      var q = new Mesh();
-      q.zquad(0, 0, 0, 1, 1, 1, 1, 1);
-      this.addMesh('sunquad', q.toArrays());
-      this.addMesh('bill', q.toArrays());
-    } catch (e) {
-      this.startFallback();
-    }
-  };
+Renderer.prototype.makeGlowTexture = function () {
+  var gl = this.gl;
+  var c = document.createElement('canvas'); c.width = 64; c.height = 64;
+  var x = c.getContext('2d');
+  var g = x.createRadialGradient(32, 32, 2, 32, 32, 30);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.4, 'rgba(255,255,255,0.5)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  var tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return tex;
+};
 
-  Renderer.prototype.setUniforms = function (shade, alpha, pulse, time, tint) {
-    var gl = this.gl;
-    gl.uniform1f(this.loc.uShade, shade);
-    gl.uniform1f(this.loc.uAlpha, alpha);
-    gl.uniform1f(this.loc.uPulse, pulse);
-    gl.uniform1f(this.loc.uTime, time);
-    gl.uniform3f(this.loc.uTint, tint ? tint[0] : 1, tint ? tint[1] : 1, tint ? tint[2] : 1);
-  };
-
-  Renderer.prototype.draw = function (name, model) {
-    var gl = this.gl, m = this.meshes[name];
-    if (!m) return;
-    gl.uniformMatrix4fv(this.loc.uModel, false, model);
-    gl.uniformMatrix3fv(this.loc.uNorMat, false, mat3FromMat4(model));
-    gl.bindBuffer(gl.ARRAY_BUFFER, m.pos);
-    gl.enableVertexAttribArray(this.loc.aPos);
-    gl.vertexAttribPointer(this.loc.aPos, 3, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, m.nor);
-    gl.enableVertexAttribArray(this.loc.aNor);
-    gl.vertexAttribPointer(this.loc.aNor, 3, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, m.col);
-    gl.enableVertexAttribArray(this.loc.aCol);
-    gl.vertexAttribPointer(this.loc.aCol, 3, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.idx);
-    gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0);
-  };
-
-  /* Billboard model matrix from the view matrix: faces the camera. */
-  Renderer.prototype.billboardModel = function (pos, w, h) {
-    var v = this.view;
-    var rx = v[0], ry = v[4], rz = v[8];
-    var ux = v[1], uy = v[5], uz = v[9];
-    var m = new Float32Array(16);
-    m[0] = rx * w; m[1] = ry * w; m[2] = rz * w; m[3] = 0;
-    m[4] = ux * h; m[5] = uy * h; m[6] = uz * h; m[7] = 0;
-    m[8] = 0; m[9] = 0; m[10] = 1; m[11] = 0;
-    m[12] = pos[0]; m[13] = pos[1]; m[14] = pos[2]; m[15] = 1;
-    return m;
-  };
-
-  Renderer.prototype.render = function (S) {
-    if (this.mode === '2d') { this.render2d(S); return; }
-    if (this.mode !== 'gl' || !this.gl) return;
-    var gl = this.gl;
-    try {
-      gl.viewport(0, 0, 1280, 720);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      this.proj = mat4Perspective(1.05, 1280 / 720, 0.5, 4000);
-      this.view = mat4LookAt(S.eye, S.center, S.up);
-      gl.uniformMatrix4fv(this.loc.uProj, false, this.proj);
-      gl.uniformMatrix4fv(this.loc.uView, false, this.view);
-      gl.uniform3fv(this.loc.uSun, WORLD.SUN_DIR);
-      gl.uniform3fv(this.loc.uCam, S.eye);
-      gl.uniform3fv(this.loc.uFogCol, FOG_COL);
-      gl.uniform1f(this.loc.uFogNear, 320);
-      gl.uniform1f(this.loc.uFogFar, 1500);
-      var I = mat4Identity();
-
-      /* sky dome (no depth, no fog) */
-      gl.disable(gl.DEPTH_TEST);
-      this.setUniforms(3, 1, 1, S.time);
-      var skyM = mat4Translate(S.eye[0], 0, S.eye[2]);
-      this.draw('sky', skyM);
-      gl.enable(gl.DEPTH_TEST);
-
-      /* sun disc, additive-ish bright quad */
-      gl.depthMask(false);
-      this.setUniforms(1, 1, 1, S.time, [1, 0.85, 0.55]);
-      var sd = WORLD.SUN_DIR, sl = Math.hypot(sd[0], sd[1], sd[2]);
-      var sunPos = [S.eye[0] + (sd[0] / sl) * 1600, 150, S.eye[2] + (sd[2] / sl) * 1600];
-      this.draw('sunquad', this.billboardModel(sunPos, 260, 260));
-      gl.depthMask(true);
-
-      /* opaque world */
-      this.setUniforms(0, 1, 1, S.time);
-      this.draw('terrain', I);
-      this.setUniforms(2, 0.94, 1, S.time);
-      this.draw('water', I);
-      this.draw('river', I);
-      this.setUniforms(0, 1, 1, S.time);
-      this.draw('trees', I);
-      this.draw('town', I);
-      this.draw('runway', I);
-      this.draw('spires', I);
-
-      /* jet (hidden in cockpit view — the camera sits inside the fuselage) */
-      var jetM = mat4Multiply(mat4Translate(S.jetPos[0], S.jetPos[1], S.jetPos[2]), mat4FromEuler(S.jetYaw, S.jetPitch, S.jetRoll));
-      if (!S.hideJet) this.draw('jet', jetM);
-
-      /* transparent haze / shafts / clouds: camera-facing billboards */
-      gl.depthMask(false);
-      var drift = Math.sin(S.time * 0.05) * 24;
-      for (var bi = 0; bi < this.billboards.haze.length; bi++) {
-        var hz = this.billboards.haze[bi];
-        this.setUniforms(1, 0.1, 1, S.time, hz.col);
-        this.draw('bill', this.billboardModel([hz.pos[0] + drift, hz.pos[1], hz.pos[2]], hz.w, hz.h));
-      }
-      for (var si = 0; si < this.billboards.shafts.length; si++) {
-        var sh = this.billboards.shafts[si];
-        this.setUniforms(1, 0.07, 1, S.time, sh.col);
-        this.draw('bill', this.billboardModel(sh.pos, sh.w, sh.h));
-      }
-      for (var ci = 0; ci < this.billboards.clouds.length; ci++) {
-        var cl = this.billboards.clouds[ci];
-        this.setUniforms(1, 0.25, 1, S.time, cl.col);
-        this.draw('bill', this.billboardModel([cl.pos[0] + drift * 0.5, cl.pos[1], cl.pos[2]], cl.w, cl.h));
-      }
-      gl.depthMask(true);
-
-      /* additive glow: rings, lights, windows, engines */
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      gl.depthMask(false);
-      var pulse = 0.85 + 0.3 * Math.sin(S.time * 3.2);
-      for (var i = 0; i < S.rings.length; i++) {
-        var r = S.rings[i];
-        var yaw = Math.atan2(r.dir[0], r.dir[2]);
-        var rm = mat4Multiply(mat4Translate(r.pos[0], r.pos[1], r.pos[2]), mat4RotateY(yaw));
-        if (r.state === 'next') this.setUniforms(1, 0.95, pulse, S.time);
-        else if (r.state === 'done') this.setUniforms(1, 0.35, 1, S.time);
-        else this.setUniforms(1, 0.7, 1, S.time);
-        this.draw('ring', rm);
-      }
-      this.setUniforms(1, 0.95, 1, S.time);
-      this.draw('runwayLights', I);
-      this.draw('townGlow', I);
-      var ab = 1 + (S.afterburner ? 0.7 : 0);
-      this.setUniforms(1, 1, ab, S.time);
-      if (!S.hideJet) this.draw('jetGlow', jetM);
-      gl.depthMask(true);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    } catch (e) {
-      /* A frame that throws must never kill the page: fall back to 2D. */
-      this.startFallback();
-      this.render2d(S);
-    }
-  };
-
-  /* ---- 2D fallback: dawn valley painted from the same height function ---- */
-  Renderer.prototype.render2d = function (S) {
-    var c = this.fctx;
-    if (!c) return;
-    try {
-      var W = 1280, H = 720;
-      /* sky */
-      var sky = c.createLinearGradient(0, 0, 0, 460);
-      sky.addColorStop(0, '#1c2450'); sky.addColorStop(0.45, '#6a4a72');
-      sky.addColorStop(0.72, '#e08a4a'); sky.addColorStop(1, '#ffd9a0');
-      c.fillStyle = sky; c.fillRect(0, 0, W, 460);
-      /* sun */
-      var sg = c.createRadialGradient(980, 300, 8, 980, 300, 190);
-      sg.addColorStop(0, 'rgba(255,236,180,0.98)'); sg.addColorStop(0.25, 'rgba(255,190,90,0.75)');
-      sg.addColorStop(1, 'rgba(255,170,70,0)');
-      c.fillStyle = sg; c.fillRect(760, 80, 440, 440);
-      c.fillStyle = '#fff3cf';
-      c.beginPath(); c.arc(980, 300, 34, 0, Math.PI * 2); c.fill();
-      /* far peaks */
-      ridge(c, -950, 470, 0.55, '#7d6a8e', 0.85);
-      /* near ridges with pines */
-      ridge(c, -620, 500, 0.8, '#4a5a44', 0.95);
-      ridge(c, -300, 540, 1.0, '#2c4630', 1.0);
-      /* lake */
-      var lk = c.createLinearGradient(0, 500, 0, 720);
-      lk.addColorStop(0, '#7d9cc4'); lk.addColorStop(0.25, '#4a7396'); lk.addColorStop(1, '#274a68');
-      c.fillStyle = lk; c.fillRect(0, 520, W, 200);
-      c.strokeStyle = 'rgba(255,220,150,0.5)'; c.lineWidth = 2;
-      for (var i = 0; i < 7; i++) {
-        var yy = 545 + i * 22;
-        c.beginPath();
-        c.moveTo(430 + Math.sin(S.time * 0.7 + i) * 30, yy);
-        c.lineTo(880 + Math.sin(S.time * 0.5 + i * 2) * 40, yy);
-        c.stroke();
-      }
-      /* runway + town lights, right side */
-      c.fillStyle = '#23262c';
-      c.beginPath(); c.moveTo(1010, 720); c.lineTo(1060, 540); c.lineTo(1090, 540); c.lineTo(1150, 720); c.closePath(); c.fill();
-      c.fillStyle = '#ffe9a8';
-      for (var k = 0; k < 8; k++) {
-        c.fillRect(1018 + k * 14, 690 - k * 18, 5, 5);
-        c.fillRect(1078 + k * 8, 690 - k * 18, 5, 5);
-      }
-      for (var t = 0; t < 12; t++) {
-        c.fillStyle = 'rgba(255,200,110,0.9)';
-        c.fillRect(1120 + (t % 4) * 22, 640 + Math.floor(t / 4) * 24, 7, 7);
-      }
-      /* next ring */
-      var rx = 640 + Math.sin(S.time * 0.4) * 8, ry = 300;
-      c.strokeStyle = 'rgba(255,210,60,0.95)'; c.lineWidth = 10;
-      c.beginPath(); c.arc(rx, ry, 74, 0, Math.PI * 2); c.stroke();
-      c.strokeStyle = 'rgba(255,240,170,0.9)'; c.lineWidth = 3;
-      c.beginPath(); c.arc(rx, ry, 74, 0, Math.PI * 2); c.stroke();
-      /* jet silhouette, banking */
-      drawJet2d(c, 640, 330, S.jetRoll || 0);
-      /* haze bands */
-      c.fillStyle = 'rgba(235,225,235,0.14)';
-      c.fillRect(0, 430, W, 26); c.fillRect(0, 500, W, 20);
-      /* vignette */
-      var vg = c.createRadialGradient(640, 360, 300, 640, 360, 760);
-      vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(8,10,24,0.35)');
-      c.fillStyle = vg; c.fillRect(0, 0, W, H);
-    } catch (e) { /* the fallback itself must never throw */ }
-  };
-
-  function ridge(c, z, baseY, amp, col, alpha) {
-    c.globalAlpha = alpha; c.fillStyle = col;
-    c.beginPath(); c.moveTo(0, 720);
-    for (var x = 0; x <= 1280; x += 16) {
-      var wx = (x - 640) * 1.1;
-      var h = WORLD.terrainHeight(wx, z);
-      c.lineTo(x, baseY - h * amp);
-    }
-    c.lineTo(1280, 720); c.closePath(); c.fill();
-    c.globalAlpha = 1;
-    /* pine dots on the near ridge */
-    if (amp >= 1) {
-      c.fillStyle = '#1d3320';
-      for (var i = 0; i < 90; i++) {
-        var px = (i * 137) % 1280, wx2 = (px - 640) * 1.1;
-        var h2 = WORLD.terrainHeight(wx2, z);
-        var py = baseY - h2 * amp;
-        c.beginPath();
-        c.moveTo(px, py - 14); c.lineTo(px - 6, py + 2); c.lineTo(px + 6, py + 2);
-        c.closePath(); c.fill();
-      }
+Renderer.prototype.buildStaticMeshes = function () {
+  var gl = this.gl;
+  // ---- Terrain grid ----
+  var tb = new MeshBuilder();
+  var NX = 100, NZ = 100, x0 = -1200, x1 = 1200, z0 = -1250, z1 = 1350;
+  var grid = [];
+  for (var j = 0; j <= NZ; j++) {
+    grid[j] = [];
+    for (var i = 0; i <= NX; i++) {
+      var x = x0 + (x1 - x0) * i / NX, z = z0 + (z1 - z0) * j / NZ;
+      grid[j][i] = { x: x, z: z, y: WORLD.terrainHeight(x, z) };
     }
   }
-
-  function drawJet2d(c, x, y, roll) {
-    c.save(); c.translate(x, y); c.rotate(roll * 0.4);
-    c.fillStyle = '#dfe6ee';
-    c.beginPath(); /* fuselage */
-    c.moveTo(-52, 0); c.lineTo(-30, -7); c.lineTo(30, -6); c.lineTo(52, 0);
-    c.lineTo(30, 7); c.lineTo(-30, 8); c.closePath(); c.fill();
-    c.fillStyle = '#c8a06a'; /* wings */
-    c.beginPath(); c.moveTo(-6, -4); c.lineTo(-58, -30); c.lineTo(-46, -34); c.lineTo(4, -6); c.closePath(); c.fill();
-    c.beginPath(); c.moveTo(-6, 5); c.lineTo(-58, 30); c.lineTo(-46, 34); c.lineTo(4, 7); c.closePath(); c.fill();
-    c.fillStyle = '#22303f'; /* canopy */
-    c.beginPath(); c.ellipse(-18, -2, 12, 5, 0, 0, Math.PI * 2); c.fill();
-    c.fillStyle = '#ff9a3c'; /* engines */
-    c.beginPath(); c.arc(50, -3, 4, 0, Math.PI * 2); c.fill();
-    c.beginPath(); c.arc(50, 3, 4, 0, Math.PI * 2); c.fill();
-    c.restore();
+  for (var jj = 0; jj < NZ; jj++) for (var ii = 0; ii < NX; ii++) {
+    var a = grid[jj][ii], b = grid[jj][ii + 1], c = grid[jj + 1][ii + 1], d = grid[jj + 1][ii];
+    var ca = terrainColor(a.x, a.z, a.y, WORLD.slope(a.x, a.z));
+    var cb = terrainColor(b.x, b.z, b.y, WORLD.slope(b.x, b.z));
+    var cc = terrainColor(c.x, c.z, c.y, WORLD.slope(c.x, c.z));
+    var cd = terrainColor(d.x, d.z, d.y, WORLD.slope(d.x, d.z));
+    tb.quad([a.x, a.y, a.z], [b.x, b.y, b.z], [c.x, c.y, c.z], [d.x, d.y, d.z], [0, 0, 0], 0);
+    // Per-vertex colours: rewrite the last 4 colour entries.
+    var n4 = tb.C.length / 3;
+    [ca, cb, cc, cd].forEach(function (col, k) {
+      tb.C[(n4 - 4 + k) * 3] = col[0]; tb.C[(n4 - 4 + k) * 3 + 1] = col[1]; tb.C[(n4 - 4 + k) * 3 + 2] = col[2];
+    });
   }
+  this.terrain = tb.build(gl, 0);
 
-  return Renderer;
-})();
+  // ---- Lake plane ----
+  var lb = new MeshBuilder();
+  var lakeCol = [0.16, 0.32, 0.5];
+  lb.quad([-285, 0.15, -380], [285, 0.15, -380], [285, 0.15, 780], [-285, 0.15, 780], lakeCol, 1);
+  this.lake = lb.build(gl, 1);
+
+  // ---- Runway + lights (mode 2 = flat emissive for markings/lights) ----
+  var rb = new MeshBuilder();
+  var R = WORLD.RUNWAY;
+  rb.quad([R.x - 13, 0.4, R.z0], [R.x + 13, 0.4, R.z0], [R.x + 13, 0.4, R.z1], [R.x - 13, 0.4, R.z1], [0.16, 0.16, 0.18], 0);
+  this.runwayBase = rb.build(gl, 0);
+  var mb = new MeshBuilder();
+  var white = [0.95, 0.95, 0.9];
+  for (var dz = R.z0 + 20; dz < R.z1 - 10; dz += 28) {
+    mb.quad([R.x - 1, 0.55, dz], [R.x + 1, 0.55, dz], [R.x + 1, 0.55, dz + 14], [R.x - 1, 0.55, dz + 14], white, 2);
+  }
+  // Threshold bars at both ends.
+  for (var k = -2; k <= 2; k++) {
+    mb.quad([R.x + k * 5 - 1.5, 0.55, R.z0 + 6], [R.x + k * 5 + 1.5, 0.55, R.z0 + 6], [R.x + k * 5 + 1.5, 0.55, R.z0 + 12], [R.x + k * 5 - 1.5, 0.55, R.z0 + 12], white, 2);
+    mb.quad([R.x + k * 5 - 1.5, 0.55, R.z1 - 12], [R.x + k * 5 + 1.5, 0.55, R.z1 - 12], [R.x + k * 5 + 1.5, 0.55, R.z1 - 6], [R.x + k * 5 - 1.5, 0.55, R.z1 - 6], white, 2);
+  }
+  // Edge lights: warm amber dots down both sides.
+  var amber = [1.0, 0.72, 0.25];
+  for (var ez = R.z0 + 8; ez <= R.z1; ez += 26) {
+    mb.quad([R.x - 14.5, 0.9, ez - 0.8], [R.x - 13.5, 0.9, ez - 0.8], [R.x - 13.5, 0.9, ez + 0.8], [R.x - 14.5, 0.9, ez + 0.8], amber, 2);
+    mb.quad([R.x + 13.5, 0.9, ez - 0.8], [R.x + 14.5, 0.9, ez - 0.8], [R.x + 14.5, 0.9, ez + 0.8], [R.x + 13.5, 0.9, ez + 0.8], amber, 2);
+  }
+  // Approach lights: a row of white lights before the threshold.
+  for (var az = R.z0 - 12; az >= R.z0 - 72; az -= 15) {
+    mb.quad([R.x - 1, 0.9, az], [R.x + 1, 0.9, az], [R.x + 1, 0.9, az + 2], [R.x - 1, 0.9, az + 2], [1, 1, 1], 2);
+  }
+  this.runwayMarks = mb.build(gl, 2);
+
+  // ---- Town: pitched-roof buildings, varied heights, lit windows ----
+  var bb = new MeshBuilder();
+  WORLD.TOWN.forEach(function (b) {
+    var hw = b.w / 2, hd = b.d / 2, y0 = b.y - 0.5, y1 = b.y + b.h;
+    var wall = b.wall, roof = b.roofC;
+    var cos = Math.cos(b.rot), sin = Math.sin(b.rot);
+    function T(px, pz, py) {
+      var rx = px * cos - pz * sin, rz = px * sin + pz * cos;
+      return [b.x + rx, py, b.z + rz];
+    }
+    // Walls (4 faces).
+    bb.quad(T(-hw, -hd, y0), T(hw, -hd, y0), T(hw, -hd, y1), T(-hw, -hd, y1), wall, 0);
+    bb.quad(T(hw, -hd, y0), T(hw, hd, y0), T(hw, hd, y1), T(hw, -hd, y1), wall, 0);
+    bb.quad(T(hw, hd, y0), T(-hw, hd, y0), T(-hw, hd, y1), T(hw, hd, y1), wall, 0);
+    bb.quad(T(-hw, hd, y0), T(-hw, -hd, y0), T(-hw, -hd, y1), T(-hw, hd, y1), wall, 0);
+    // Roof: gable prism (two slopes + gable ends) or flat cap.
+    if (b.roof === 'gable') {
+      var rh = b.h * 0.45 + 2;
+      bb.quad(T(-hw, -hd, y1), T(0, 0, y1 + rh), T(0, hd, y1 + rh), T(-hw, hd, y1), roof, 0);
+      bb.quad(T(hw, -hd, y1), T(hw, hd, y1), T(0, hd, y1 + rh), T(0, -hd, y1 + rh), roof, 0);
+      bb.tri(T(-hw, -hd, y1), T(hw, -hd, y1), T(0, -hd, y1 + rh), roof, 0);
+      bb.tri(T(hw, hd, y1), T(-hw, hd, y1), T(0, hd, y1 + rh), roof, 0);
+    } else {
+      bb.quad(T(-hw, -hd, y1), T(hw, -hd, y1), T(hw, hd, y1), T(-hw, hd, y1), roof, 0);
+    }
+    // Lit windows on the two long faces, varied warmth per building.
+    var warm = b.warm;
+    var winCol = [1.0 * warm + 0.25, 0.72 * warm + 0.12, 0.3 * warm + 0.08];
+    var cols = Math.max(2, Math.floor(b.w / 6));
+    for (var f = 0; f < b.floors; f++) {
+      var wy = y0 + 2.2 + f * 3.4;
+      if (wy > y1 - 1.2) break;
+      for (var ci = 0; ci < cols; ci++) {
+        var wx = -hw + 2 + (b.w - 4) * (ci + 0.5) / cols;
+        var vary = 0.7 + ((ci * 7 + f * 3 + Math.floor(b.x)) % 5) * 0.08;
+        var wc = [winCol[0] * vary, winCol[1] * vary, winCol[2] * vary];
+        bb.quad(T(wx - 0.9, -hd - 0.15, wy), T(wx + 0.9, -hd - 0.15, wy), T(wx + 0.9, -hd - 0.15, wy + 1.5), T(wx - 0.9, -hd - 0.15, wy + 1.5), wc, 2);
+        bb.quad(T(wx + 0.9, hd + 0.15, wy), T(wx - 0.9, hd + 0.15, wy), T(wx - 0.9, hd + 0.15, wy + 1.5), T(wx + 0.9, hd + 0.15, wy + 1.5), wc, 2);
+      }
+    }
+  });
+  // Windsock by the strip: pole + orange cone.
+  var wx0 = WORLD.RUNWAY.x - 24, wz0 = 120, wy0 = WORLD.terrainHeight(wx0, wz0);
+  bb.quad([wx0 - 0.3, wy0, wz0], [wx0 + 0.3, wy0, wz0], [wx0 + 0.3, wy0 + 9, wz0], [wx0 - 0.3, wy0 + 9, wz0], [0.8, 0.8, 0.8], 0);
+  bb.tri([wx0, wy0 + 9, wz0], [wx0 + 4.5, wy0 + 8.2, wz0], [wx0, wy0 + 7.6, wz0], [1.0, 0.5, 0.15], 2);
+  this.town = bb.build(gl, 0);
+
+  // ---- Forest: layered pines with trunks, lean and tint variation ----
+  var fb = new MeshBuilder();
+  WORLD.TREES.forEach(function (t) {
+    var s = t.s, lean = t.lean, y = t.y;
+    var g1 = [0.1 * t.tint, 0.26 * t.tint, 0.12 * t.tint];
+    var g2 = [0.13 * t.tint, 0.32 * t.tint, 0.15 * t.tint];
+    var g3 = [0.16 * t.tint, 0.38 * t.tint, 0.18 * t.tint];
+    var trunk = [0.23, 0.15, 0.1];
+    var c = Math.cos(t.rot), sn = Math.sin(t.rot);
+    function P(dx, dy, dz) {
+      var rx = dx * c - dz * sn, rz = dx * sn + dz * c;
+      return [t.x + rx + lean * dy, y + dy, t.z + rz];
+    }
+    // Trunk (thin box, 4 sides).
+    fb.quad(P(-0.5 * s, 0, -0.5 * s), P(0.5 * s, 0, -0.5 * s), P(0.5 * s, 2.4 * s, -0.5 * s), P(-0.5 * s, 2.4 * s, -0.5 * s), trunk, 0);
+    fb.quad(P(0.5 * s, 0, -0.5 * s), P(0.5 * s, 0, 0.5 * s), P(0.5 * s, 2.4 * s, 0.5 * s), P(0.5 * s, 2.4 * s, -0.5 * s), trunk, 0);
+    // Three layered cones (6-sided pyramids), widest at the bottom.
+    var radii = [3.4, 2.5, 1.6];
+    for (var li = 0; li < 3; li++) {
+      var baseY = (1.6 + li * 3.4) * s, topY = baseY + 4.6 * s, rad = radii[li] * s;
+      var col = [g1, g2, g3][li];
+      var apex = P(0, topY, 0);
+      for (var k = 0; k < 6; k++) {
+        var a1 = k * Math.PI / 3, a2 = (k + 1) * Math.PI / 3;
+        fb.tri(P(Math.cos(a1) * rad, baseY, Math.sin(a1) * rad),
+               P(Math.cos(a2) * rad, baseY, Math.sin(a2) * rad), apex, col, 0);
+      }
+    }
+  });
+  this.forest = fb.build(gl, 0);
+};
+
+Renderer.prototype.buildRings = function () {
+  var gl = this.gl;
+  var out = [];
+  WORLD.RINGS.forEach(function (ring) {
+    var b = new MeshBuilder();
+    var R = ring.r, tube = 1.1;
+    var col = [0.35, 0.95, 1.0];
+    var colHot = [0.9, 1.0, 1.0];
+    var SEG = 28;
+    for (var i = 0; i < SEG; i++) {
+      var a1 = i * Math.PI * 2 / SEG, a2 = (i + 1) * Math.PI * 2 / SEG;
+      var p1 = [Math.cos(a1) * R, Math.sin(a1) * R, 0];
+      var p2 = [Math.cos(a2) * R, Math.sin(a2) * R, 0];
+      var q1 = [Math.cos(a1) * (R - tube * 2.4), Math.sin(a1) * (R - tube * 2.4), 0];
+      var q2 = [Math.cos(a2) * (R - tube * 2.4), Math.sin(a2) * (R - tube * 2.4), 0];
+      b.quad(p1, p2, q2, q1, col, 2);
+      // Bright inner edge.
+      b.quad(q1, q2, [Math.cos(a2) * (R - tube * 3.4), Math.sin(a2) * (R - tube * 3.4), 0],
+             [Math.cos(a1) * (R - tube * 3.4), Math.sin(a1) * (R - tube * 3.4), 0], colHot, 2);
+    }
+    // Small chevron markers around the ring.
+    for (var m = 0; m < 4; m++) {
+      var am = m * Math.PI / 2 + Math.PI / 4;
+      var cx = Math.cos(am) * (R + 4), cy = Math.sin(am) * (R + 4);
+      b.tri([cx - 1.6, cy, 0], [cx + 1.6, cy, 0], [cx, cy - 2.6, 0], [1.0, 0.85, 0.3], 2);
+    }
+    out.push({ mesh: b.build(gl, 2), ring: ring });
+  });
+  return out;
+};
+
+Renderer.prototype.drawMesh = function (mesh, model) {
+  var gl = this.gl;
+  gl.uniformMatrix4fv(this.uModel, false, new Float32Array(model));
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.ibo);
+  var stride = 7 * 4;
+  gl.enableVertexAttribArray(this.aPos);
+  gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(this.aCol);
+  gl.vertexAttribPointer(this.aCol, 3, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(this.aMode);
+  gl.vertexAttribPointer(this.aMode, 1, gl.FLOAT, false, stride, 24);
+  gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+};
+
+// ---- Sky (2D): dawn gradient + sun glow + soft radial cloud puffs ----
+Renderer.prototype.drawSky = function (w, h, time, heading) {
+  var ctx = this.sky.getContext('2d');
+  if (this.sky.width !== w) { this.sky.width = w; this.sky.height = h; }
+  var g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, '#2c3a6e');
+  g.addColorStop(0.35, '#7d6a9e');
+  g.addColorStop(0.55, '#e8a06a');
+  g.addColorStop(0.72, '#f7c98a');
+  g.addColorStop(1, '#f2d9a8');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  // Sun glow, low on the horizon ahead-left.
+  var sx = w * 0.3, sy = h * 0.62;
+  var sg = ctx.createRadialGradient(sx, sy, 4, sx, sy, 260);
+  sg.addColorStop(0, 'rgba(255,236,180,0.95)');
+  sg.addColorStop(0.25, 'rgba(255,200,120,0.55)');
+  sg.addColorStop(1, 'rgba(255,190,110,0)');
+  ctx.fillStyle = sg;
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#fff3cf';
+  ctx.beginPath(); ctx.arc(sx, sy, 26, 0, Math.PI * 2); ctx.fill();
+  // Soft-edged drifting cloud puffs (radial gradients only — no rectangles).
+  WORLD.CLOUDS.forEach(function (cl) {
+    var u = (cl.u + time * cl.drift * 0.02) % 1.2 - 0.1;
+    var cx = u * w, cy = cl.v * h, cw = cl.w * w, ch = cl.h * h;
+    var cg = ctx.createRadialGradient(cx, cy, 2, cx, cy, cw);
+    cg.addColorStop(0, 'rgba(255,235,215,' + (cl.alpha * 0.85).toFixed(2) + ')');
+    cg.addColorStop(0.6, 'rgba(255,225,200,' + (cl.alpha * 0.4).toFixed(2) + ')');
+    cg.addColorStop(1, 'rgba(255,225,200,0)');
+    ctx.save();
+    ctx.translate(cx, cy); ctx.scale(1, ch / cw); ctx.translate(-cx, -cy);
+    ctx.fillStyle = cg;
+    ctx.fillRect(cx - cw, cy - cw, cw * 2, cw * 2);
+    ctx.restore();
+  });
+  // Smooth horizon haze: a vertical gradient wash, feathered, no edges.
+  var hz = ctx.createLinearGradient(0, h * 0.55, 0, h * 0.85);
+  hz.addColorStop(0, 'rgba(244,214,170,0)');
+  hz.addColorStop(0.6, 'rgba(244,214,170,0.35)');
+  hz.addColorStop(1, 'rgba(244,214,170,0)');
+  ctx.fillStyle = hz;
+  ctx.fillRect(0, h * 0.55, w, h * 0.3);
+};
+
+// ---- Full 3D frame ----
+Renderer.prototype.renderGL = function (state) {
+  var gl = this.gl;
+  var w = this.glCanvas.width, h = this.glCanvas.height;
+  gl.viewport(0, 0, w, h);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  var jet = state.jet;
+  var fx = Math.sin(jet.heading), fz = -Math.cos(jet.heading);
+  var eye, center;
+  if (state.camMode === 'cockpit') {
+    eye = [jet.x + fx * 1.5, jet.y + 1.1, jet.z + fz * 1.5];
+    center = [jet.x + fx * 120, jet.y + Math.sin(jet.pitch) * 120 + 2, jet.z + fz * 120];
+  } else if (state.camMode === 'title') {
+    // Title camera: close behind the parked jet, aimed UP over the valley
+    // so the jet drops into the clear strip BELOW the centred title card,
+    // big and detailed, with lake and peaks beyond it.
+    eye = [jet.x + 8, jet.y + 4.5, jet.z + 20];
+    center = [jet.x - 2, jet.y + 18, jet.z - 40];
+  } else {
+    // Chase: behind and above the jet, smoothed by the caller.
+    var bx = state.camPos.x, by = state.camPos.y, bz = state.camPos.z;
+    eye = [bx, by, bz];
+    center = [jet.x + fx * 60, jet.y + 2, jet.z + fz * 60];
+  }
+  var view = mat4LookAt(eye, center, [0, 1, 0]);
+  var proj = mat4Perspective(deg2rad(62), w / h, 0.5, 4200);
+  var mvp = mat4Multiply(proj, view);
+  gl.uniformMatrix4fv(this.uMVP, false, new Float32Array(mvp));
+  gl.uniform1f(this.uTime, this.time);
+  gl.uniform3f(this.uHaze, 0.93, 0.82, 0.68);
+  var ident = mat4Identity();
+  this.drawMesh(this.terrain, ident);
+  this.drawMesh(this.lake, ident);
+  this.drawMesh(this.runwayBase, ident);
+  this.drawMesh(this.runwayMarks, ident);
+  this.drawMesh(this.town, ident);
+  this.drawMesh(this.forest, ident);
+  // Rings: vertical annuli facing along the valley; passed rings dim to gold.
+  var self = this;
+  this.ringMeshes.forEach(function (rm) {
+    var ring = rm.ring;
+    if (state.ringVisible && !state.ringVisible(ring)) return;
+    var model = mat4Translate(ident, ring.x, ring.y, ring.z);
+    // Face the ring toward the jet (yaw so its plane is square to the jet).
+    var dx = state.jet.x - ring.x, dz = state.jet.z - ring.z;
+    var yaw = Math.atan2(dx, dz);
+    model = mat4RotateY(model, yaw);
+    self.drawMesh(rm.mesh, model);
+  });
+  // The hero jet (skip in cockpit view — the canopy frame is DOM).
+  if (state.camMode !== 'cockpit') {
+    var jm = mat4Translate(ident, jet.x, jet.y, jet.z);
+    jm = mat4RotateY(jm, jet.heading);
+    jm = mat4RotateX(jm, -jet.pitch);
+    jm = mat4RotateZ(jm, jet.roll);
+    jm = mat4Scale(jm, 4.2, 4.2, 4.2);
+    this.drawMesh(this.jetMesh, jm);
+  }
+};
+
+// ---- 2D fallback: the whole valley drawn flat, still readable ----
+Renderer.prototype.render2D = function (state) {
+  var ctx = this.sky.getContext('2d');
+  var w = this.sky.width, h = this.sky.height;
+  var jet = state.jet;
+  // Distant ridges, layered with atmospheric perspective.
+  function ridge(baseY, amp, col, seed) {
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (var x = 0; x <= w; x += 16) {
+      var y = baseY - fbm2(x * 0.008 + seed, seed, 3) * amp;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath(); ctx.fill();
+  }
+  ridge(h * 0.52, 90, '#8d7fa8', 3.1);
+  ridge(h * 0.6, 70, '#6d5f8a', 7.7);
+  // Snow-capped near peaks with noisy edges.
+  ridge(h * 0.66, 110, '#5c6b7a', 11.2);
+  ctx.fillStyle = 'rgba(245,244,248,0.85)';
+  for (var px = 0; px < w; px += 90) {
+    var py = h * 0.66 - fbm2(px * 0.008 + 11.2, 11.2, 3) * 110;
+    ctx.beginPath();
+    ctx.moveTo(px - 34, py + 26); ctx.lineTo(px, py - 6); ctx.lineTo(px + 34, py + 26);
+    ctx.closePath(); ctx.fill();
+  }
+  // Forest band.
+  ridge(h * 0.72, 40, '#2e4a2c', 15.5);
+  // Lake with shimmer strokes + sun glitter path.
+  var lg = ctx.createLinearGradient(0, h * 0.68, 0, h);
+  lg.addColorStop(0, '#7fa8c8'); lg.addColorStop(1, '#2e5a86');
+  ctx.fillStyle = lg;
+  ctx.fillRect(0, h * 0.68, w, h * 0.32);
+  ctx.strokeStyle = 'rgba(255,220,150,0.5)';
+  ctx.lineWidth = 2;
+  for (var i = 0; i < 26; i++) {
+    var gy = h * 0.7 + i * 7;
+    var gw = 30 + (i % 5) * 22;
+    ctx.beginPath();
+    ctx.moveTo(w * 0.3 - gw / 2 + Math.sin(this.time * 0.7 + i) * 6, gy);
+    ctx.lineTo(w * 0.3 + gw / 2 + Math.sin(this.time * 0.7 + i) * 6, gy);
+    ctx.stroke();
+  }
+  // Runway strip (bright, centreline dashes) on the east shore.
+  ctx.fillStyle = '#26262a';
+  ctx.beginPath();
+  ctx.moveTo(w * 0.78, h * 0.72); ctx.lineTo(w * 0.86, h * 0.72);
+  ctx.lineTo(w * 0.94, h); ctx.lineTo(w * 0.7, h);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f5f5ee';
+  for (var d = 0; d < 8; d++) {
+    var ry = h * 0.74 + d * (h * 0.03);
+    ctx.fillRect(w * (0.8 + d * 0.006) - 2, ry, 4, 12);
+  }
+  // Town: small pitched-roof houses with lit windows.
+  for (var t = 0; t < 12; t++) {
+    var tx = w * (0.62 + (t % 6) * 0.055), ty = h * (0.7 + Math.floor(t / 6) * 0.06);
+    ctx.fillStyle = ['#b09a7a', '#9a8a72', '#c0a888'][t % 3];
+    ctx.fillRect(tx, ty, 26, 16);
+    ctx.fillStyle = ['#7a3a28', '#4a4f55', '#8a5a30'][t % 3];
+    ctx.beginPath();
+    ctx.moveTo(tx - 2, ty); ctx.lineTo(tx + 13, ty - 9); ctx.lineTo(tx + 28, ty); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,200,110,0.9)';
+    ctx.fillRect(tx + 5, ty + 5, 4, 5); ctx.fillRect(tx + 16, ty + 5, 4, 5);
+  }
+  // Next ring, fully in frame, glowing.
+  if (state.nextRing) {
+    var rg = state.nextRing;
+    var rx = w * 0.62, ry = h * 0.42;
+    ctx.strokeStyle = 'rgba(80,230,255,0.95)';
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(rx, ry, 46, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(rx, ry, 40, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#eafcff';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('RING ' + rg.id, rx, ry + 62);
+  }
+  // Hero jet, chase view.
+  if (state.camMode !== 'cockpit') drawJet2D(ctx, w * 0.5, h * 0.62, 1.15, jet.roll, jet.ab);
+};
+
+Renderer.prototype.render = function (state, time) {
+  this.time = time;
+  var w = 1280, h = 720;
+  this.drawSky(w, h, time, state.jet.heading);
+  if (this.glOK) {
+    try { this.renderGL(state); return; }
+    catch (e) { this.glOK = false; }
+  }
+  this.render2D(state);
+};

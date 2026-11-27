@@ -1,650 +1,508 @@
-/* game.js — AURORA RIDGE game logic: flight physics, ring course, landing,
-   HUD (compass, radar, gauges), radio dialogue, screens, scoring, saves.
-   Zero combat. Everything degrades cleanly if audio or WebGL is missing. */
+// game.js — Aurora Ridge game logic: screens, HUD, input, modes, scoring.
+// Written fresh from the prose brief. Zero combat. Ring-run + landing.
 'use strict';
 
-var Game = (function () {
-  var $ = function (id) { return document.getElementById(id); };
-  var BEST_KEY = 'aurora-ridge-best-v1';
-  var GRADE_ORDER = { S: 4, A: 3, B: 2, C: 1, '—': 0 };
+var MODES = {
+  dawn: { name: 'DAWN RUN', sub: 'The full 10-ring course through the valley', rings: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], time: 300, desc: 'Ten glowing rings over the mirror lake, then land on the lit strip.' },
+  circuit: { name: 'LAKE CIRCUIT', sub: 'A short 5-ring loop low over the water', rings: [1, 2, 3, 5, 9], time: 180, desc: 'Five rings, low and fast over the mirror lake. A gentle warm-up.' },
+  free: { name: 'FREE FLIGHT', sub: 'No timer — explore the valley at dawn', rings: [], time: 0, desc: 'No timer, no rings to chase. Just you, the valley, and first light.' }
+};
 
-  var MODES = {
-    dawn: { name: 'DAWN RUN', rings: WORLD.RINGS, par: 240, label: 'Dawn Run' },
-    lake: { name: 'LAKE CIRCUIT', rings: WORLD.LAKE_RINGS, par: 120, label: 'Lake Circuit' },
-    free: { name: 'FREE FLIGHT', rings: [], par: 0, label: 'Free Flight' },
+var RADIO_LINES = [
+  { who: 'TOWER', text: 'Dawn One, runway clear, wind calm off the lake.' },
+  { who: 'PAK IDRUS', text: 'This valley wakes up slow, Rani. Fly it gentle.' },
+  { who: 'TOWER', text: 'Ring one, low over the water — you are looking good.' },
+  { who: 'PAK IDRUS', text: 'My grandfather fished this lake before the strip.' },
+  { who: 'TOWER', text: 'Ring four, left over the pines, hold her steady.' },
+  { who: 'PAK IDRUS', text: 'The pines remember every pilot who rushed. Do not rush.' },
+  { who: 'TOWER', text: 'Ring seven, through the gap — nice and easy now.' },
+  { who: 'PAK IDRUS', text: 'See the sun on the snow? That is the valley saying good morning.' },
+  { who: 'TOWER', text: 'Final ring ahead, then bring her home to the strip.' },
+  { who: 'TOWER', text: 'Dawn One, cleared to land, runway two-seven, centreline.' }
+];
+
+function Game() {
+  this.jet = new JetState();
+  this.audio = new AudioSys();
+  this.screen = 'title'; // title | briefing | flight | pause | results | help
+  this.mode = 'dawn';
+  this.camMode = 'chase';
+  this.camPos = { x: 0, y: 0, z: 0 };
+  this.input = { left: false, right: false, up: false, down: false };
+  this.rings = [];
+  this.ringIndex = 0;
+  this.score = 0; this.style = 1.0; this.smooth = 100;
+  this.timeLeft = 0; this.elapsed = 0;
+  this.wind = { x: 2.5, z: -1.0, label: 'W 6 kt' };
+  this.radioIdx = 0; this.radioTimer = 0;
+  this.runLog = []; // per-ring times
+  this.best = {};
+  try { this.best = JSON.parse(localStorage.getItem('auroraRidgeBest') || '{}'); } catch (e) { this.best = {}; }
+  this.shotMode = null;
+  this.buildHUD();
+  this.showScreen('title');
+}
+
+Game.prototype.bestGrade = function (mode) {
+  return this.best[mode] || '—';
+};
+
+Game.prototype.buildHUD = function () {
+  var hud = document.getElementById('hud');
+  hud.innerHTML = [
+    '<div id="compass"><div id="compass-tape"></div><div id="compass-centre">▲</div></div>',
+    '<div id="hud-top-right"><div id="hud-timer">--:--</div><div id="hud-rings">RING 0/10</div><div id="hud-score">SCORE 0</div></div>',
+    '<div id="panel-left"><canvas id="radar" width="150" height="110"></canvas>',
+    '<div id="gauge-rows"></div></div>',
+    '<div id="panel-right"><div id="obj-title">OBJECTIVES</div><div id="obj-list"></div>',
+    '<div id="style-row">STYLE <span id="style-mult">x1.0</span></div>',
+    '<div id="wind-row">WIND <span id="wind-val">W 6 kt</span></div></div>',
+    '<div id="radio-line"><span id="radio-who">TOWER</span><span id="radio-text"></span></div>',
+    '<div id="next-ring"><span id="next-ring-label">NEXT RING</span><span id="next-ring-dist">— m</span></div>',
+    '<div id="cockpit-panel"><div class="cp-gauge"><div class="cp-label">ALT</div><div class="cp-val" id="cp-alt">0</div></div>',
+    '<div class="cp-gauge"><div class="cp-label">SPD</div><div class="cp-val" id="cp-spd">0</div></div>',
+    '<div class="cp-gauge"><div class="cp-label">HDG</div><div class="cp-val" id="cp-hdg">000°</div></div>',
+    '<div class="cp-gauge"><div class="cp-label">THR</div><div class="cp-bar"><div id="cp-thr" class="cp-fill"></div></div></div>',
+    '<div class="cp-gauge"><div class="cp-label">FUEL</div><div class="cp-bar"><div id="cp-fuel" class="cp-fill fuel"></div></div></div></div>',
+    '<div id="cockpit-frame"></div>',
+    '<div id="fallback-note">2D VIEW — WebGL unavailable, flying on the backup renderer</div>'
+  ].join('');
+  var rows = [
+    ['ALT', 'alt'], ['SPD', 'spd'], ['V/S', 'vs'], ['HDG', 'hdg'],
+    ['THR', 'thr'], ['AB', 'ab'], ['FUEL', 'fuel'], ['WIND', 'wind']
+  ];
+  document.getElementById('gauge-rows').innerHTML = rows.map(function (r) {
+    return '<div class="gauge-row"><span class="g-label">' + r[0] + '</span><span class="g-val" id="g-' + r[1] + '">—</span></div>';
+  }).join('');
+};
+
+Game.prototype.showScreen = function (name) {
+  this.screen = name;
+  ['title', 'briefing', 'pause', 'results', 'help'].forEach(function (s) {
+    var el = document.getElementById('screen-' + s);
+    if (el) el.style.display = (s === name) ? 'flex' : 'none';
+  });
+  document.getElementById('hud').style.display = (name === 'flight' || name === 'pause') ? 'block' : 'none';
+  // In cockpit view the canopy frame overlaps the screen edges, so the HUD
+  // elements shift inward (see style.css #hud.cockpit rules).
+  document.getElementById('hud').classList.toggle('cockpit', name === 'flight' && this.camMode === 'cockpit');
+  document.getElementById('cockpit-panel').style.display = (name === 'flight' && this.camMode === 'cockpit') ? 'flex' : 'none';
+  document.getElementById('cockpit-frame').style.display = (name === 'flight' && this.camMode === 'cockpit') ? 'block' : 'none';
+  if (name === 'title') this.fillTitle();
+  if (name === 'results') this.fillResults();
+};
+
+Game.prototype.fillTitle = function () {
+  var self = this;
+  document.getElementById('title-best').textContent =
+    'BEST — DAWN RUN ' + self.bestGrade('dawn') + '  ·  LAKE CIRCUIT ' + self.bestGrade('circuit') + '  ·  FREE FLIGHT ' + self.bestGrade('free');
+};
+
+Game.prototype.startRun = function (mode) {
+  this.mode = mode;
+  var def = MODES[mode];
+  this.jet.reset(mode);
+  // Start parked on the strip, facing north; briefing covers the route.
+  this.jet.x = WORLD.RUNWAY.x; this.jet.z = WORLD.RUNWAY.cz + 60;
+  this.jet.y = WORLD.terrainHeight(this.jet.x, this.jet.z) + 2.2;
+  this.jet.heading = Math.PI;
+  this.rings = def.rings.map(function (id) {
+    var r = WORLD.RINGS[id - 1];
+    return { id: r.id, x: r.x, y: r.y, z: r.z, r: r.r, passed: false, missed: false };
+  });
+  this.ringIndex = 0;
+  this.score = 0; this.style = 1.0; this.smooth = 100;
+  this.elapsed = 0; this.timeLeft = def.time;
+  this.radioIdx = 0; this.radioTimer = 0;
+  this.runLog = [];
+  this.camMode = 'chase';
+  this.snapCamera();
+  this.showBriefing();
+};
+
+Game.prototype.showBriefing = function () {
+  var def = MODES[this.mode];
+  document.getElementById('brief-title').textContent = def.name;
+  document.getElementById('brief-desc').textContent = def.desc;
+  document.getElementById('brief-meta').textContent =
+    (def.rings.length ? def.rings.length + ' rings  ·  ' : 'Free flight  ·  ') +
+    (def.time ? 'Time limit ' + fmtTime(def.time) + '  ·  ' : '') +
+    'Wind W 6 kt  ·  Fuel 100%  ·  Pilot Rani “Dawn” Kusuma';
+  this.drawRouteMap();
+  this.showScreen('briefing');
+};
+
+Game.prototype.drawRouteMap = function () {
+  var c = document.getElementById('route-map');
+  if (!c) return;
+  var ctx = c.getContext('2d');
+  var w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  // Valley floor.
+  ctx.fillStyle = '#20301f'; ctx.fillRect(0, 0, w, h);
+  // Lake.
+  ctx.fillStyle = '#3d6f9e';
+  ctx.beginPath(); ctx.ellipse(w * 0.42, h * 0.5, w * 0.16, h * 0.42, 0, 0, Math.PI * 2); ctx.fill();
+  // Ridges.
+  ctx.fillStyle = '#4a5a48';
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(w * 0.2, 0); ctx.lineTo(w * 0.24, h); ctx.lineTo(0, h); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(w, 0); ctx.lineTo(w * 0.78, 0); ctx.lineTo(w * 0.74, h); ctx.lineTo(w, h); ctx.closePath(); ctx.fill();
+  // Runway.
+  ctx.fillStyle = '#d8d8d0';
+  ctx.fillRect(w * 0.68, h * 0.12, 5, h * 0.62);
+  ctx.fillStyle = '#f2e6b8';
+  ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('AIRSTRIP', w * 0.7, h * 0.1);
+  // Ring course.
+  var pts = this.rings.map(function (r) {
+    return { x: w * 0.42 + (r.x / 300) * w * 0.2, y: h * 0.5 + ((r.z - 280) / 1100) * h * 0.48, id: r.id };
+  });
+  ctx.strokeStyle = '#7fe8ff'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  pts.forEach(function (p, i) { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+  ctx.stroke();
+  pts.forEach(function (p) {
+    ctx.fillStyle = '#101418';
+    ctx.beginPath(); ctx.arc(p.x, p.y, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#7fe8ff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 10, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#eafcff'; ctx.font = 'bold 10px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('' + p.id, p.x, p.y + 3.5);
+  });
+  // Start marker.
+  ctx.fillStyle = '#ffd27f';
+  ctx.beginPath(); ctx.arc(w * 0.68, h * 0.72, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f2e6b8'; ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('START', w * 0.7, h * 0.72 + 4);
+};
+
+Game.prototype.beginFlight = function () {
+  this.showScreen('flight');
+  this.radioTimer = 0.1;
+  this.setRadio(0);
+  this.audio.ensure();
+};
+
+Game.prototype.setRadio = function (idx) {
+  var line = RADIO_LINES[idx % RADIO_LINES.length];
+  document.getElementById('radio-who').textContent = line.who;
+  document.getElementById('radio-text').textContent = '“' + line.text + '”';
+  this.audio.radioSquelch();
+};
+
+Game.prototype.snapCamera = function () {
+  var jet = this.jet;
+  var fx = Math.sin(jet.heading), fz = -Math.cos(jet.heading);
+  this.camPos.x = jet.x - fx * 20; this.camPos.y = jet.y + 5.5; this.camPos.z = jet.z - fz * 20;
+};
+
+Game.prototype.nextRing = function () {
+  return this.rings[this.ringIndex] || null;
+};
+
+Game.prototype.update = function (dt) {
+  if (this.screen !== 'flight') return;
+  var jet = this.jet;
+  jet.ab = !!this.input.ab;
+  if (this.input.throttleUp) jet.throttle = clamp(jet.throttle + 0.6 * dt, 0.15, 1);
+  if (this.input.throttleDown) jet.throttle = clamp(jet.throttle - 0.6 * dt, 0.15, 1);
+  jet.update(dt, this.input, this.wind);
+  this.elapsed += dt;
+  if (this.mode !== 'free' && this.timeLeft > 0) {
+    this.timeLeft -= dt;
+    if (this.timeLeft <= 0) { this.timeLeft = 0; this.endRun('time'); return; }
+  }
+  // Smooth-flying style: gentle banks build the multiplier.
+  var bank = Math.abs(jet.roll);
+  if (bank < 0.35) this.smooth = Math.min(100, this.smooth + 1.2 * dt);
+  else this.smooth = Math.max(0, this.smooth - 6 * dt);
+  this.style = 1 + (this.smooth / 100) * 2;
+  // Ring checks.
+  var ring = this.nextRing();
+  if (ring) {
+    var dx = jet.x - ring.x, dy = jet.y - ring.y, dz = jet.z - ring.z;
+    var dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < ring.r + 5) {
+      ring.passed = true;
+      this.runLog.push({ ring: ring.id, t: this.elapsed });
+      var pts = Math.round(100 * this.style);
+      this.score += pts;
+      if (this.mode !== 'free') this.timeLeft += 8;
+      this.audio.chime();
+      this.ringIndex++;
+      this.setRadio(this.ringIndex + 1);
+      if (this.ringIndex >= this.rings.length) {
+        this.setRadio(9);
+      }
+    } else if (this.ringIndex < this.rings.length) {
+      // Missed only once the jet is actually airborne and well past the
+      // ring along the course — never while still parked on the strip,
+      // where every ring sits "behind" the jet's starting position.
+      var ahead = !jet.onGround && (jet.z - ring.z) > 130 && Math.abs(jet.x - ring.x) > 60;
+      if (ahead && !ring.missed) {
+        ring.missed = true;
+        this.runLog.push({ ring: ring.id, t: this.elapsed, missed: true });
+        if (this.mode !== 'free') this.timeLeft = Math.max(0, this.timeLeft - 10);
+        this.ringIndex++;
+      }
+    }
+  }
+  // Landing: on the strip, slow, centred.
+  if (jet.onGround && jet.speed < 8 && jet.landed) {
+    this.endRun('landed');
+    return;
+  }
+  if (jet.crashed) { this.endRun('crashed'); return; }
+  // Radio lines rotate slowly.
+  this.radioTimer -= dt;
+  if (this.radioTimer <= 0) {
+    this.radioIdx++;
+    this.setRadio(this.radioIdx);
+    this.radioTimer = 9;
+  }
+  // Camera follow (chase): ease behind the jet.
+  var fx = Math.sin(jet.heading), fz = -Math.cos(jet.heading);
+  var tx = jet.x - fx * 20, ty = jet.y + 5.5 + Math.sin(jet.pitch) * 4, tz = jet.z - fz * 20;
+  var k = Math.min(1, 4.5 * dt);
+  this.camPos.x += (tx - this.camPos.x) * k;
+  this.camPos.y += (ty - this.camPos.y) * k;
+  this.camPos.z += (tz - this.camPos.z) * k;
+  this.audio.setEngine(jet.throttle, jet.speed, !jet.onGround);
+  this.updateHUD();
+};
+
+Game.prototype.gradeFor = function (outcome) {
+  if (outcome === 'crashed' || outcome === 'time') return 'C';
+  var ringsDone = this.rings.filter(function (r) { return r.passed; }).length;
+  var total = this.rings.length || 1;
+  var frac = ringsDone / total;
+  if (outcome === 'landed' && frac >= 0.9 && this.smooth > 70) return 'S';
+  if (frac >= 0.8 && this.smooth > 55) return 'A';
+  if (frac >= 0.6) return 'B';
+  return 'C';
+};
+
+Game.prototype.endRun = function (outcome) {
+  var grade = this.gradeFor(outcome);
+  this.outcome = outcome; this.grade = grade;
+  var landingAcc = 0;
+  if (outcome === 'landed') {
+    var off = Math.abs(this.jet.x - WORLD.RUNWAY.x);
+    landingAcc = Math.max(0, Math.round(100 - off * 3));
+  }
+  this.finalStats = {
+    score: this.score, grade: grade, outcome: outcome,
+    rings: this.rings.filter(function (r) { return r.passed; }).length,
+    totalRings: this.rings.length,
+    smooth: Math.round(this.smooth), landing: landingAcc,
+    time: fmtTime(this.elapsed),
+    ringLog: this.runLog.slice()
   };
+  var prev = this.best[this.mode];
+  var order = { 'S': 4, 'A': 3, 'B': 2, 'C': 1, '—': 0 };
+  if (!prev || order[grade] > order[prev]) {
+    this.best[this.mode] = grade;
+    try { localStorage.setItem('auroraRidgeBest', JSON.stringify(this.best)); } catch (e) {}
+  }
+  if (outcome === 'landed') this.audio.rumble();
+  this.showScreen('results');
+};
 
-  var G = null; /* the live state */
+Game.prototype.fillResults = function () {
+  var s = this.finalStats;
+  var outcomeText = { landed: 'LANDED CLEAN ON THE STRIP', crashed: 'RUN ENDED — THE VALLEY WINS THIS TIME', time: 'TIME UP OVER THE LAKE' }[s.outcome] || 'RUN COMPLETE';
+  document.getElementById('res-grade').textContent = s.grade;
+  document.getElementById('res-title').textContent = outcomeText;
+  document.getElementById('res-mode').textContent = MODES[this.mode].name + '  ·  ' + s.time;
+  var rows = [
+    ['SCORE', '' + s.score],
+    ['RINGS', s.rings + ' / ' + s.totalRings],
+    ['SMOOTH FLYING', s.smooth + '%'],
+    ['LANDING ACCURACY', s.landing + '%']
+  ];
+  document.getElementById('res-rows').innerHTML = rows.map(function (r) {
+    return '<div class="res-row"><span>' + r[0] + '</span><span>' + r[1] + '</span></div>';
+  }).join('');
+  // Per-ring time chart.
+  var chart = document.getElementById('res-chart');
+  var bars = this.runLog.map(function (e) {
+    var hgt = e.missed ? 8 : Math.max(10, Math.min(64, e.t * 2));
+    return '<div class="chart-bar' + (e.missed ? ' missed' : '') + '" style="height:' + hgt + 'px" title="Ring ' + e.ring + '"></div>';
+  }).join('');
+  chart.innerHTML = bars || '<div class="chart-empty">No rings on this run — try Free Flight to learn the valley.</div>';
+  document.getElementById('res-best').textContent = 'BEST GRADE FOR THIS MODE: ' + this.bestGrade(this.mode);
+};
 
-  function newState() {
-    return {
-      screen: 'title', mode: 'dawn', camera: 'chase',
-      jet: { x: 0, y: 60, z: -760, yaw: Math.PI, pitch: 0, roll: 0, speed: 55, throttle: 0.62, fuel: 100 },
-      afterburner: false, wind: 3, /* m/s from the east, pushes west */
-      rings: [], ringIdx: 0, ringTimes: [], score: 0, style: 1.0, styleSum: 0, styleN: 0,
-      time: 0, penalty: 0, landed: false, crashed: false, landAcc: 0,
-      radioUntil: 0, radioShown: {}, msgUntil: 0, msgText: '',
-      prevScreen: 'title', result: null, bounceUntil: 0,
-      camEye: [0, 80, -800], camCenter: [0, 60, -700],
-      shotMode: 0, frozenTime: 0,
-    };
+Game.prototype.updateHUD = function () {
+  var jet = this.jet;
+  var hdg = Math.round((rad2deg(jet.heading) + 360) % 360);
+  var set = function (id, v) { var el = document.getElementById(id); if (el) el.textContent = v; };
+  set('g-alt', Math.round(jet.y * 3.28) + ' ft');
+  set('g-spd', Math.round(jet.speed * 1.94) + ' kt');
+  set('g-vs', (jet.vspeed >= 0 ? '+' : '') + Math.round(jet.vspeed * 196.85) + ' fpm');
+  set('g-hdg', ('00' + hdg).slice(-3) + '°');
+  set('g-thr', Math.round(jet.throttle * 100) + '%');
+  set('g-ab', jet.ab ? 'ON' : '—');
+  set('g-fuel', Math.round(jet.fuel) + '%');
+  set('g-wind', this.wind.label);
+  set('hud-timer', this.mode === 'free' ? fmtTime(this.elapsed) : fmtTime(this.timeLeft));
+  set('hud-rings', 'RING ' + this.ringIndex + '/' + this.rings.length);
+  set('hud-score', 'SCORE ' + this.score);
+  set('style-mult', 'x' + this.style.toFixed(1));
+  set('wind-val', this.wind.label);
+  var ring = this.nextRing();
+  if (ring) {
+    var d = Math.sqrt(Math.pow(jet.x - ring.x, 2) + Math.pow(jet.y - ring.y, 2) + Math.pow(jet.z - ring.z, 2));
+    set('next-ring-dist', Math.round(d * 3.28) + ' ft');
+    set('next-ring-label', 'NEXT RING ' + ring.id);
+  } else {
+    set('next-ring-dist', 'LAND');
+    set('next-ring-label', 'LAND ON THE STRIP');
   }
-
-  function bestGrades() {
-    try {
-      var raw = window.localStorage.getItem(BEST_KEY);
-      return raw ? JSON.parse(raw) : {};
-    } catch (e) { return {}; }
-  }
-  function saveBest(mode, grade) {
-    try {
-      var b = bestGrades();
-      if (GRADE_ORDER[grade] > GRADE_ORDER[b[mode] || '—']) {
-        b[mode] = grade;
-        window.localStorage.setItem(BEST_KEY, JSON.stringify(b));
-      }
-    } catch (e) { /* saves are optional */ }
-  }
-
-  /* ---------- screens ---------- */
-  function show(id) {
-    var ids = ['screen-title', 'screen-brief', 'screen-pause', 'screen-results', 'screen-help'];
-    for (var i = 0; i < ids.length; i++) $(ids[i]).hidden = (ids[i] !== id);
-    $('hud').hidden = !(id === null);
-  }
-  function showScreen(name) {
-    G.screen = name;
-    if (name === 'title') { show('screen-title'); refreshBestLabels(); }
-    else if (name === 'brief') { show('screen-brief'); drawBrief(); }
-    else if (name === 'fly') { show(null); }
-    else if (name === 'pause') { show('screen-pause'); }
-    else if (name === 'results') { show('screen-results'); }
-    else if (name === 'help') { G.prevScreen = G.screen === 'help' ? G.prevScreen : G.screen; show('screen-help'); }
-    $('cockpit').hidden = !(name === 'fly' && G.camera === 'cockpit');
-  }
-  function refreshBestLabels() {
-    var b = bestGrades();
-    $('best-dawn').textContent = 'BEST ' + (b.dawn || '—');
-    $('best-lake').textContent = 'BEST ' + (b.lake || '—');
-    $('best-free').textContent = 'BEST ' + (b.free || '—');
-  }
-
-  /* ---------- run setup ---------- */
-  function startRun(mode) {
-    G.mode = mode;
-    var def = MODES[mode];
-    G.rings = def.rings.map(function (r) {
-      return { pos: [r[0], r[1], r[2]], name: r[3], state: 'todo', dir: [0, 0, 1] };
-    });
-    for (var i = 0; i < G.rings.length; i++) {
-      var nxt = G.rings[Math.min(i + 1, G.rings.length - 1)];
-      var dx = nxt.pos[0] - G.rings[i].pos[0], dz = nxt.pos[2] - G.rings[i].pos[2];
-      var l = Math.hypot(dx, dz) || 1;
-      G.rings[i].dir = [dx / l, 0, dz / l];
+  // Compass tape: heading marks scrolling under the centre caret.
+  var tape = document.getElementById('compass-tape');
+  if (tape) {
+    var marks = [];
+    for (var off = -60; off <= 60; off += 15) {
+      var hh = ((hdg + off) % 360 + 360) % 360;
+      var label = hh === 0 ? 'N' : hh === 90 ? 'E' : hh === 180 ? 'S' : hh === 270 ? 'W' : ('' + hh);
+      marks.push('<span style="left:' + (50 + off * 0.55) + '%">' + label + '</span>');
     }
-    if (G.rings.length) G.rings[0].state = 'next';
-    G.ringIdx = 0; G.ringTimes = []; G.score = 0; G.style = 1.0; G.styleSum = 0; G.styleN = 0;
-    G.time = 0; G.penalty = 0; G.landed = false; G.crashed = false; G.landAcc = 0;
-    G.radioShown = {}; G.msgUntil = 0; G.bounceUntil = 0; G.result = null;
-    var j = G.jet;
-    j.x = 0; j.y = 62; j.z = -780; j.yaw = Math.PI; j.pitch = 0; j.roll = 0;
-    j.speed = 55; j.throttle = 0.62; j.fuel = 100;
-    G.camEye = [0, 78, -812]; G.camCenter = [0, 60, -720];
-    say('TOWER', WORLD.RADIO.tower[0], 6);
-    showScreen('fly');
-    AudioSys.stopTheme();
+    tape.innerHTML = marks.join('');
   }
+  // Cockpit gauges.
+  set('cp-alt', Math.round(jet.y * 3.28));
+  set('cp-spd', Math.round(jet.speed * 1.94));
+  set('cp-hdg', ('00' + hdg).slice(-3) + '°');
+  var thr = document.getElementById('cp-thr'); if (thr) thr.style.width = Math.round(jet.throttle * 100) + '%';
+  var fuel = document.getElementById('cp-fuel'); if (fuel) fuel.style.width = Math.round(jet.fuel) + '%';
+  // Objectives list.
+  var obj = document.getElementById('obj-list');
+  if (obj) {
+    obj.innerHTML = this.rings.map(function (r, i) {
+      var cls = r.passed ? 'done' : (i === this.ringIndex ? 'next' : '');
+      return '<div class="obj-row ' + cls + '">' + (r.passed ? '✓' : r.missed ? '✕' : '○') + ' Ring ' + r.id + '</div>';
+    }, this).join('') || '<div class="obj-row">Explore the valley</div>';
+  }
+  this.drawRadar();
+};
 
-  function quitToTitle() {
-    AudioSys.startTheme();
-    showScreen('title');
+Game.prototype.drawRadar = function () {
+  var c = document.getElementById('radar');
+  if (!c) return;
+  var ctx = c.getContext('2d');
+  var w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(8,20,16,0.85)';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(120,255,180,0.35)';
+  ctx.beginPath(); ctx.arc(w / 2, h / 2, 44, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(w / 2, h / 2, 22, 0, Math.PI * 2); ctx.stroke();
+  // Lake blob.
+  ctx.fillStyle = 'rgba(90,160,220,0.5)';
+  ctx.beginPath(); ctx.ellipse(w * 0.42, h * 0.5, 14, 38, 0, 0, Math.PI * 2); ctx.fill();
+  // Runway.
+  ctx.fillStyle = '#ffd27f';
+  ctx.fillRect(w * 0.68, h * 0.12, 3, h * 0.7);
+  // Rings.
+  var self = this;
+  this.rings.forEach(function (r, i) {
+    var rx = w * 0.42 + (r.x / 300) * 26, ry = h * 0.5 + ((r.z - 280) / 1100) * h * 0.9;
+    ctx.fillStyle = r.passed ? '#7fff9e' : (i === self.ringIndex ? '#ff5d5d' : '#7fe8ff');
+    ctx.beginPath(); ctx.arc(rx, ry, i === self.ringIndex ? 5 : 3.5, 0, Math.PI * 2); ctx.fill();
+  });
+  // Jet.
+  var jx = w * 0.42 + (this.jet.x / 300) * 26, jy = h * 0.5 + ((this.jet.z - 280) / 1100) * h * 0.9;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(jx, jy - 6); ctx.lineTo(jx + 4, jy + 5); ctx.lineTo(jx - 4, jy + 5);
+  ctx.closePath(); ctx.fill();
+  // Next-ring bearing line.
+  var ring = this.nextRing();
+  if (ring) {
+    var rx2 = w * 0.42 + (ring.x / 300) * 26, ry2 = h * 0.5 + ((ring.z - 280) / 1100) * h * 0.9;
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.beginPath(); ctx.moveTo(jx, jy); ctx.lineTo(rx2, ry2); ctx.stroke();
   }
+};
 
-  /* ---------- radio / messages ---------- */
-  function say(speaker, text, secs) {
-    $('radio-speaker').textContent = speaker;
-    $('radio-text').textContent = text;
-    $('radio-line').hidden = false;
-    G.radioUntil = G.time + (secs || 5);
-  }
-  function centerMsg(text, secs) {
-    $('center-msg').textContent = text;
-    $('center-msg').hidden = false;
-    G.msgUntil = G.time + (secs || 2.2);
-  }
+Game.prototype.togglePause = function () {
+  if (this.screen === 'flight') this.showScreen('pause');
+  else if (this.screen === 'pause') this.showScreen('flight');
+};
 
-  /* ---------- physics ---------- */
-  function forward(j) {
-    var cp = Math.cos(j.pitch);
-    return [-Math.sin(j.yaw) * cp, Math.sin(j.pitch), -Math.cos(j.yaw) * cp];
-  }
-  function headingDeg(j) {
-    var f = forward(j);
-    var h = Math.atan2(f[0], -f[2]) * 180 / Math.PI;
-    return (h + 360) % 360;
-  }
+Game.prototype.toggleCamera = function () {
+  this.camMode = this.camMode === 'chase' ? 'cockpit' : 'chase';
+  if (this.screen === 'flight') this.showScreen('flight');
+};
 
-  function update(dt) {
-    if (G.screen !== 'fly') return;
-    var j = G.jet;
-    var k = Keys.down;
-    /* steering */
-    var rollT = 0, pitchT = 0;
-    if (k['ArrowLeft'] || k['KeyA']) rollT = -0.95;
-    if (k['ArrowRight'] || k['KeyD']) rollT = 0.95;
-    if (k['ArrowUp'] || k['KeyW']) pitchT = -0.42;
-    if (k['ArrowDown'] || k['KeyS']) pitchT = 0.42;
-    var prevRoll = j.roll, prevPitch = j.pitch;
-    j.roll += (rollT - j.roll) * Math.min(1, dt * 3.2);
-    j.pitch += (pitchT - j.pitch) * Math.min(1, dt * 2.6);
-    j.yaw += -Math.sin(j.roll) * 0.55 * dt;
-    /* gentle auto-level when hands off */
-    if (rollT === 0) j.roll *= Math.max(0, 1 - dt * 0.9);
-    if (pitchT === 0) j.pitch *= Math.max(0, 1 - dt * 0.7);
-    /* speed + fuel */
-    G.afterburner = !!(k['ShiftLeft'] || k['ShiftRight']) && j.fuel > 0;
-    var target = G.afterburner ? 96 : 55;
-    if (j.fuel <= 0) target = 32;
-    j.speed += (target - j.speed) * Math.min(1, dt * 0.7);
-    j.fuel = Math.max(0, j.fuel - dt * (G.afterburner ? 1.4 : 0.22));
-    /* style: gentle flying raises the multiplier */
-    var agitation = Math.abs(j.roll - prevRoll) / Math.max(dt, 0.001) + Math.abs(j.pitch - prevPitch) / Math.max(dt, 0.001);
-    if (agitation < 0.55) G.style = Math.min(2.0, G.style + dt * 0.05);
-    else if (agitation > 1.6) G.style = Math.max(1.0, G.style - dt * 0.35);
-    G.styleSum += G.style; G.styleN++;
-    /* move */
-    var f = forward(j);
-    j.x += f[0] * j.speed * dt - G.wind * dt;
-    j.y += f[1] * j.speed * dt;
-    j.z += f[2] * j.speed * dt;
-    j.x = clamp(j.x, -640, 640); j.z = clamp(j.z, -940, 940);
-    j.y = clamp(j.y, 4, 320);
-    G.time += dt;
-    AudioSys.setEngine(j.throttle + (G.afterburner ? 0.38 : 0), G.afterburner, j.speed * 1.944);
-
-    /* rings */
-    var cur = G.rings[G.ringIdx];
-    if (cur) {
-      var dx = j.x - cur.pos[0], dy = j.y - cur.pos[1], dz = j.z - cur.pos[2];
-      var dist = Math.hypot(dx, dy, dz);
-      if (dist < 12.5) passRing(cur);
-      else {
-        var toRing = [cur.pos[0] - j.x, cur.pos[1] - j.y, cur.pos[2] - j.z];
-        var behind = (f[0] * toRing[0] + f[1] * toRing[1] + f[2] * toRing[2]) < 0;
-        if (behind && dist > 70) missRing(cur);
-      }
-    }
-    /* radio lines by ring */
-    var idx = G.ringIdx;
-    if (idx === 3 && !G.radioShown.t1) { G.radioShown.t1 = 1; say('TOWER', WORLD.RADIO.tower[1], 5); }
-    if (idx === 5 && !G.radioShown.i1) { G.radioShown.i1 = 1; say('PAK IDRUS', WORLD.RADIO.idrus[1], 5); }
-    if (idx === 7 && !G.radioShown.i2) { G.radioShown.i2 = 1; say('PAK IDRUS', WORLD.RADIO.idrus[2], 5); }
-    if (idx === G.rings.length - 1 && G.rings.length && !G.radioShown.t2) {
-      G.radioShown.t2 = 1; say('TOWER', WORLD.RADIO.tower[2], 5);
-    }
-    /* hide expired radio / message */
-    if (G.time > G.radioUntil) $('radio-line').hidden = true;
-    if (G.time > G.msgUntil) $('center-msg').hidden = true;
-
-    /* terrain / water collision + landing */
-    var ground = WORLD.terrainHeight(j.x, j.z);
-    var overLake = WORLD.lakeT(j.x, j.z) < 1;
-    var overRunway = Math.abs(j.x - WORLD.RUNWAY.cx) < 12 && j.z > WORLD.RUNWAY.cz - WORLD.RUNWAY.len / 2 && j.z < WORLD.RUNWAY.cz + WORLD.RUNWAY.len / 2;
-    var allRingsDone = G.rings.length === 0 || G.ringIdx >= G.rings.length;
-    if (overRunway && allRingsDone && j.y < WORLD.RUNWAY.y + 4.5 && G.time > G.bounceUntil) {
-      if (j.speed < 74 && Math.abs(j.pitch) < 0.28 && Math.abs(j.roll) < 0.32) {
-        G.landAcc = clamp(1 - Math.abs(j.x - WORLD.RUNWAY.cx) / 12, 0, 1);
-        land();
-      } else {
-        j.y = WORLD.RUNWAY.y + 5.5;
-        j.speed *= 0.985;
-        G.bounceUntil = G.time + 3;
-        centerMsg('TOO FAST — GO AROUND', 2.5);
-        AudioSys.thud();
-      }
-    } else if ((overLake && j.y < 5) || (!overRunway && j.y < ground + 3)) {
-      crash(overLake ? 'ditched in the mirror lake' : 'clipped the ridge');
-    }
+Game.prototype.handleKey = function (code, down) {
+  var k = code;
+  if (k === 'ArrowLeft' || k === 'KeyA') this.input.left = down;
+  else if (k === 'ArrowRight' || k === 'KeyD') this.input.right = down;
+  else if (k === 'ArrowUp' || k === 'KeyW') this.input.up = down;
+  else if (k === 'ArrowDown' || k === 'KeyS') this.input.down = down;
+  else if (k === 'ShiftLeft' || k === 'ShiftRight') this.input.ab = down;
+  else if (k === 'KeyQ') this.input.throttleDown = down;
+  else if (k === 'KeyE') this.input.throttleUp = down;
+  if (!down) return;
+  if (k === 'KeyM') { this.audio.ensure(); this.audio.toggleMute(); }
+  else if (k === 'KeyV') { if (this.screen === 'flight') this.toggleCamera(); }
+  else if (k === 'KeyP') { if (this.screen === 'flight' || this.screen === 'pause') this.togglePause(); }
+  else if (k === 'KeyR') { if (this.screen === 'results' || this.screen === 'flight') this.startRun(this.mode); }
+  else if (k === 'Enter') {
+    if (this.screen === 'briefing') this.beginFlight();
+    else if (this.screen === 'results') this.showScreen('title');
   }
+  else if (k === 'Escape') { if (this.screen === 'help') this.showScreen('title'); }
+  else if (this.screen === 'title') {
+    if (k === 'Digit1') this.startRun('dawn');
+    else if (k === 'Digit2') this.startRun('circuit');
+    else if (k === 'Digit3') this.startRun('free');
+    else if (k === 'KeyH') this.showScreen('help');
+  }
+};
 
-  function passRing(ring) {
-    ring.state = 'done';
-    var bonus = 100 + Math.round(G.style * 50);
-    G.score += bonus;
-    G.ringTimes.push(G.time);
-    G.ringIdx++;
-    AudioSys.chime();
-    centerMsg('RING ' + G.ringIdx + '/' + G.rings.length + '  +' + bonus, 2);
-    var nxt = G.rings[G.ringIdx];
-    if (nxt) nxt.state = 'next';
-    else if (G.mode !== 'free') {
-      say('TOWER', 'All rings clear, Rani. Bring her home to the runway — ground crew is waiting.', 6);
-    }
-  }
-  function missRing(ring) {
-    ring.state = 'done';
-    G.penalty += 15;
-    G.score = Math.max(0, G.score - 50);
-    G.ringTimes.push(-1);
-    G.ringIdx++;
-    centerMsg('RING MISSED  +15s', 2);
-    var nxt = G.rings[G.ringIdx];
-    if (nxt) nxt.state = 'next';
-  }
-
-  function land() {
-    G.landed = true;
-    AudioSys.rumble();
-    say('TOWER', WORLD.RADIO.tower[3], 6);
-    finishRun(true);
-  }
-  function crash(why) {
-    G.crashed = true;
-    AudioSys.thud();
-    finishRun(false, why);
-  }
-
-  function finishRun(landed, why) {
-    var def = MODES[G.mode];
-    var ringsHit = G.ringTimes.filter(function (t) { return t >= 0; }).length;
-    var total = G.rings.length;
-    var avgStyle = G.styleN ? G.styleSum / G.styleN : 1;
-    var totalTime = G.time + G.penalty;
-    var timeBonus = 0;
-    if (landed && def.par > 0) timeBonus = Math.max(0, Math.round((def.par - totalTime) * 10));
-    if (landed) G.score += Math.round(500 * G.landAcc) + timeBonus;
-    var grade = 'C';
-    if (landed && total > 0 && ringsHit === total && G.landAcc >= 0.8 && avgStyle >= 1.4) grade = 'S';
-    else if (landed && total > 0 && ringsHit === total) grade = 'A';
-    else if (landed && ringsHit >= Math.ceil(total * 0.8)) grade = 'B';
-    else if (landed) grade = 'B';
-    if (!landed) grade = 'C';
-    if (G.mode === 'free' && landed) grade = avgStyle >= 1.4 ? 'S' : 'A';
-    G.result = {
-      landed: landed, why: why || '', grade: grade, ringsHit: ringsHit, total: total,
-      time: totalTime, score: G.score, avgStyle: avgStyle, landAcc: G.landAcc,
-      timeBonus: timeBonus, fuel: G.jet.fuel,
-    };
-    saveBest(G.mode, grade);
-    showResults();
-  }
-
-  /* ---------- results ---------- */
-  function showResults() {
-    var r = G.result;
-    G.screen = 'results';
-    show('screen-results');
-    $('res-head').textContent = r.landed ? 'RUN COMPLETE — ' + MODES[G.mode].name : 'RUN ENDED — ' + (r.why || 'flight over');
-    $('res-grade').textContent = r.grade;
-    var lines = [];
-    lines.push('Rings: ' + r.ringsHit + ' / ' + r.total + (r.total ? '' : ' (free flight)'));
-    lines.push('Time: ' + fmtTime(r.time) + (G.penalty ? '  (incl. +' + G.penalty + 's penalties)' : ''));
-    lines.push('Score: ' + r.score + (r.timeBonus ? '  (time bonus +' + r.timeBonus + ')' : ''));
-    lines.push('Smooth flying: ×' + r.avgStyle.toFixed(2) + ' average style');
-    lines.push(r.landed ? 'Landing accuracy: ' + Math.round(r.landAcc * 100) + '% on the centreline' : 'No landing — ' + r.why);
-    lines.push('Fuel remaining: ' + Math.round(r.fuel) + '%');
-    $('res-lines').innerHTML = lines.map(function (l) { return '<div>' + l + '</div>'; }).join('');
-    drawChart();
-  }
-  function drawChart() {
-    var cv = $('res-chart'), c = cv.getContext('2d');
-    if (!c) return;
-    c.clearRect(0, 0, 560, 150);
-    c.fillStyle = '#0a1428'; c.fillRect(0, 0, 560, 150);
-    var times = G.ringTimes;
-    if (!times.length) {
-      c.fillStyle = '#9fc6ff'; c.font = '14px sans-serif'; c.textAlign = 'center';
-      c.fillText('Free flight — no ring times to chart.', 280, 78);
-      return;
-    }
-    var prev = 0, max = 1;
-    var splits = times.map(function (t) { var s = t < 0 ? 0 : t - prev; prev = t < 0 ? prev : t; return s; });
-    for (var i = 0; i < splits.length; i++) max = Math.max(max, splits[i]);
-    var bw = 560 / splits.length;
-    for (var j = 0; j < splits.length; j++) {
-      var h = splits[j] > 0 ? (splits[j] / max) * 100 : 8;
-      c.fillStyle = times[j] < 0 ? '#c05050' : '#ffd23c';
-      c.fillRect(j * bw + 8, 128 - h, bw - 16, h);
-      c.fillStyle = '#dbe9ff'; c.font = '11px sans-serif'; c.textAlign = 'center';
-      c.fillText('R' + (j + 1), j * bw + bw / 2, 144);
-      if (splits[j] > 0) c.fillText(splits[j].toFixed(1) + 's', j * bw + bw / 2, 120 - h);
-    }
-    c.fillStyle = '#9fc6ff'; c.font = '12px sans-serif'; c.textAlign = 'left';
-    c.fillText('Seconds per ring (red = missed)', 10, 16);
-  }
-
-  /* ---------- briefing map ---------- */
-  function drawBrief() {
-    var def = MODES[G.mode];
-    $('brief-title').textContent = def.name + ' — BRIEFING';
-    var cv = $('brief-map'), c = cv.getContext('2d');
-    if (c) {
-      c.clearRect(0, 0, 560, 300);
-      c.fillStyle = '#0a1428'; c.fillRect(0, 0, 560, 300);
-      /* terrain tint bands */
-      for (var y = 0; y < 300; y += 6) {
-        for (var x = 0; x < 560; x += 6) {
-          var wx = (x / 560) * 1300 - 650, wz = (y / 300) * 1900 - 950;
-          var h = WORLD.terrainHeight(wx, wz);
-          if (WORLD.lakeT(wx, wz) < 1) c.fillStyle = '#2c5a80';
-          else if (h > 85) c.fillStyle = '#dfe6ee';
-          else if (h > 55) c.fillStyle = '#5a564e';
-          else if (h > 16) c.fillStyle = '#24401f';
-          else c.fillStyle = '#3d5c2a';
-          c.fillRect(x, y, 6, 6);
-        }
-      }
-      var px = function (wx) { return (wx + 650) / 1300 * 560; };
-      var py = function (wz) { return (wz + 950) / 1900 * 300; };
-      /* runway */
-      c.fillStyle = '#e8e8e8';
-      c.fillRect(px(WORLD.RUNWAY.cx) - 3, py(WORLD.RUNWAY.cz - 130), 6, 42);
-      /* route */
-      var rings = def.rings;
-      if (rings.length) {
-        c.strokeStyle = '#ffd23c'; c.lineWidth = 2; c.beginPath();
-        c.moveTo(px(0), py(-780));
-        for (var i = 0; i < rings.length; i++) {
-          c.lineTo(px(rings[i][0]), py(rings[i][2]));
-          c.fillStyle = '#ffd23c';
-          c.beginPath(); c.arc(px(rings[i][0]), py(rings[i][2]), 7, 0, Math.PI * 2); c.fill();
-          c.fillStyle = '#0b1020'; c.font = 'bold 9px sans-serif'; c.textAlign = 'center';
-          c.fillText(String(i + 1), px(rings[i][0]), py(rings[i][2]) + 3);
-        }
-        c.lineTo(px(WORLD.RUNWAY.cx), py(WORLD.RUNWAY.cz));
-        c.stroke();
-      }
-      c.fillStyle = '#7fe0a8'; c.font = 'bold 11px sans-serif'; c.textAlign = 'left';
-      c.fillText('START', px(0) + 8, py(-780) + 4);
-      c.fillText('RUNWAY', px(WORLD.RUNWAY.cx) + 8, py(WORLD.RUNWAY.cz) + 4);
-    }
-    var notes = [];
-    if (G.mode === 'dawn') notes.push('Route: 10 rings from the north end of the mirror lake, through the rock gap, past the town — then land on the lit runway.');
-    if (G.mode === 'lake') notes.push('Route: 5 rings low over the mirror lake. Short, fast, and all about smooth water-skimming turns.');
-    if (G.mode === 'free') notes.push('Route: none. Explore the valley — the lake, the pines, the snow peaks, the airstrip town.');
-    notes.push('Wind: 6 kt from the east — it will push you west; hold a touch of right bank on the long legs.');
-    notes.push('Fuel: full tank. Afterburner (SHIFT) is fast and thirsty — save some for the final approach.');
-    notes.push('Tower: Rani “Dawn” Kusuma flying. Pak Idrus on the radio between rings.');
-    $('brief-text').textContent = notes.join('\n');
-  }
-
-  /* ---------- HUD ---------- */
-  function drawCompass() {
-    var cv = $('compass'), c = cv.getContext('2d');
-    if (!c) return;
-    var hdg = headingDeg(G.jet);
-    c.clearRect(0, 0, 640, 44);
-    c.fillStyle = '#0a1428'; c.fillRect(0, 0, 640, 44);
-    c.textAlign = 'center'; c.font = 'bold 11px sans-serif';
-    for (var d = -120; d <= 120; d += 5) {
-      var a = (hdg + d + 360) % 360;
-      var x = 320 + d * 2.4;
-      var major = a % 30 === 0;
-      c.strokeStyle = major ? '#cfe4ff' : 'rgba(160,190,255,0.5)';
-      c.lineWidth = major ? 2 : 1;
-      c.beginPath(); c.moveTo(x, major ? 8 : 16); c.lineTo(x, 26); c.stroke();
-      if (major) {
-        var label = a === 0 ? 'N' : a === 90 ? 'E' : a === 180 ? 'S' : a === 270 ? 'W' : String(a);
-        c.fillStyle = '#eef4ff'; c.fillText(label, x, 40);
-      }
-    }
-    c.fillStyle = '#ffd23c';
-    c.beginPath(); c.moveTo(320, 2); c.lineTo(314, 10); c.lineTo(326, 10); c.closePath(); c.fill();
-    c.font = 'bold 12px sans-serif';
-    c.fillText(String(Math.round(hdg)).padStart(3, '0') + '°', 320, 40);
-  }
-
-  function drawRadar() {
-    var cv = $('radar'), c = cv.getContext('2d');
-    if (!c) return;
-    var W2 = 220, H2 = 170;
-    c.clearRect(0, 0, W2, H2);
-    c.fillStyle = '#06101f'; c.fillRect(0, 0, W2, H2);
-    var px = function (wx) { return (wx + 650) / 1300 * W2; };
-    var py = function (wz) { return (wz + 950) / 1900 * H2; };
-    /* lake */
-    c.fillStyle = '#1d4a70';
-    c.beginPath(); c.ellipse(px(0), py(-170), 175 / 1300 * W2, 360 / 1900 * H2, 0, 0, Math.PI * 2); c.fill();
-    /* runway */
-    c.fillStyle = '#e8e8e8';
-    c.fillRect(px(140) - 2, py(300), 4, py(560) - py(300));
-    /* town */
-    c.fillStyle = '#ffd28a';
-    c.fillRect(px(250) - 2, py(440) - 2, 4, 4);
-    /* rings */
-    for (var i = 0; i < G.rings.length; i++) {
-      var r = G.rings[i];
-      c.fillStyle = r.state === 'done' ? '#3fae6a' : r.state === 'next' ? '#ffd23c' : '#8fb8dd';
-      c.beginPath(); c.arc(px(r.pos[0]), py(r.pos[2]), r.state === 'next' ? 5 : 3.5, 0, Math.PI * 2); c.fill();
-    }
-    /* jet */
-    var hdg = headingDeg(G.jet) * Math.PI / 180;
-    c.save();
-    c.translate(px(G.jet.x), py(G.jet.z));
-    c.rotate(hdg);
-    c.fillStyle = '#ffffff';
-    c.beginPath(); c.moveTo(0, -7); c.lineTo(5, 6); c.lineTo(-5, 6); c.closePath(); c.fill();
-    c.restore();
-    /* next-ring bearing */
-    var cur = G.rings[G.ringIdx];
-    if (cur) {
-      var dx = cur.pos[0] - G.jet.x, dz = cur.pos[2] - G.jet.z;
-      var brg = (Math.atan2(dx, -dz) * 180 / Math.PI + 360) % 360;
-      c.fillStyle = '#9fc6ff'; c.font = '11px sans-serif'; c.textAlign = 'left';
-      c.fillText('BRG ' + String(Math.round(brg)).padStart(3, '0') + '°', 6, 14);
-    }
-  }
-
-  function drawPanel() {
-    var cv = $('panel-gauges'), c = cv.getContext('2d');
-    if (!c) return;
-    c.clearRect(0, 0, 1280, 118);
-    var j = G.jet;
-    function gauge(cx, label, drawFn) {
-      c.save(); c.translate(cx, 52);
-      c.fillStyle = '#101828'; c.beginPath(); c.arc(0, 0, 40, 0, Math.PI * 2); c.fill();
-      c.strokeStyle = '#5f8fd0'; c.lineWidth = 2; c.beginPath(); c.arc(0, 0, 40, 0, Math.PI * 2); c.stroke();
-      drawFn();
-      c.fillStyle = '#9fc6ff'; c.font = 'bold 10px sans-serif'; c.textAlign = 'center';
-      c.fillText(label, 0, 55);
-      c.restore();
-    }
-    gauge(120, 'ATTITUDE', function () {
-      c.save();
-      c.beginPath(); c.arc(0, 0, 38, 0, Math.PI * 2); c.clip();
-      c.rotate(-j.roll);
-      c.fillStyle = '#2a6db0'; c.fillRect(-40, -40, 80, 40 + clamp(j.pitch * 60, -36, 36));
-      c.fillStyle = '#8a6a3c'; c.fillRect(-40, clamp(j.pitch * 60, -36, 36), 80, 40);
-      c.restore();
-      c.strokeStyle = '#ffd23c'; c.lineWidth = 2;
-      c.beginPath(); c.moveTo(-18, 0); c.lineTo(18, 0); c.stroke();
-    });
-    gauge(300, 'AIRSPEED KT', function () {
-      var kt = j.speed * 1.944;
-      c.strokeStyle = '#7fe0a8'; c.lineWidth = 3;
-      var a = -Math.PI * 0.75 + clamp(kt / 220, 0, 1) * Math.PI * 1.5;
-      c.beginPath(); c.moveTo(0, 0); c.lineTo(Math.cos(a) * 32, Math.sin(a) * 32); c.stroke();
-      c.fillStyle = '#fff'; c.font = 'bold 15px sans-serif'; c.textAlign = 'center';
-      c.fillText(String(Math.round(kt)), 0, 6);
-    });
-    gauge(480, 'ALT FT', function () {
-      var ft = (j.y - 2) * 3.28;
-      c.strokeStyle = '#7fd4ff'; c.lineWidth = 3;
-      var a = -Math.PI * 0.75 + clamp(ft / 1200, 0, 1) * Math.PI * 1.5;
-      c.beginPath(); c.moveTo(0, 0); c.lineTo(Math.cos(a) * 32, Math.sin(a) * 32); c.stroke();
-      c.fillStyle = '#fff'; c.font = 'bold 15px sans-serif'; c.textAlign = 'center';
-      c.fillText(String(Math.round(ft)), 0, 6);
-    });
-    gauge(660, 'HEADING', function () {
-      var h = headingDeg(j);
-      c.fillStyle = '#fff'; c.font = 'bold 16px sans-serif'; c.textAlign = 'center';
-      c.fillText(String(Math.round(h)).padStart(3, '0') + '°', 0, 6);
-      c.strokeStyle = '#ffd23c'; c.lineWidth = 2;
-      c.beginPath(); c.moveTo(0, -34); c.lineTo(0, -26); c.stroke();
-    });
-    gauge(840, 'FUEL %', function () {
-      c.strokeStyle = '#3c8cff'; c.lineWidth = 3;
-      var a = -Math.PI * 0.75 + clamp(j.fuel / 100, 0, 1) * Math.PI * 1.5;
-      c.beginPath(); c.moveTo(0, 0); c.lineTo(Math.cos(a) * 32, Math.sin(a) * 32); c.stroke();
-      c.fillStyle = '#fff'; c.font = 'bold 15px sans-serif'; c.textAlign = 'center';
-      c.fillText(String(Math.round(j.fuel)), 0, 6);
-    });
-    /* digital strip on the right */
-    c.fillStyle = '#eef4ff'; c.font = 'bold 15px sans-serif'; c.textAlign = 'left';
-    var cur = G.rings[G.ringIdx];
-    c.fillText(cur ? 'NEXT  ' + cur.name.toUpperCase() : (G.mode === 'free' ? 'FREE FLIGHT — ENJOY THE VALLEY' : 'ALL RINGS CLEAR — LAND ON THE RUNWAY'), 940, 44);
-    c.fillStyle = '#ffd23c'; c.font = 'bold 17px sans-serif';
-    c.fillText('SCORE ' + G.score + '   STYLE ×' + G.style.toFixed(1) + '   ' + fmtTime(G.time + G.penalty), 940, 76);
-  }
-
-  function updateHUD() {
-    var j = G.jet;
-    $('hud-mode').textContent = MODES[G.mode].name;
-    $('g-alt').textContent = Math.round((j.y - 2) * 3.28) + ' FT';
-    $('g-spd').textContent = Math.round(j.speed * 1.944) + ' KT';
-    $('g-vs').textContent = Math.round(Math.sin(j.pitch) * j.speed * 196.85) + ' FPM';
-    $('g-hdg').textContent = String(Math.round(headingDeg(j))).padStart(3, '0') + '°';
-    $('g-thr').textContent = Math.round(j.throttle * 100 + (G.afterburner ? 38 : 0)) + '%';
-    $('bar-thr').style.width = Math.round(j.throttle * 100) + '%';
-    $('bar-ab').style.width = G.afterburner ? '100%' : '0%';
-    $('g-ab').textContent = G.afterburner ? 'ON' : 'OFF';
-    $('bar-fuel').style.width = Math.round(j.fuel) + '%';
-    $('g-fuel').textContent = Math.round(j.fuel) + '%';
-    $('g-wind').textContent = '6 KT E';
-    var cur = G.rings[G.ringIdx];
-    if (G.mode === 'free') {
-      $('ring-count').textContent = 'FREE FLIGHT';
-      $('ring-dist').textContent = 'NO RINGS';
-    } else if (cur) {
-      $('ring-count').textContent = 'RING ' + (G.ringIdx + 1) + '/' + G.rings.length;
-      $('ring-dist').textContent = fmtDist(Math.hypot(j.x - cur.pos[0], j.y - cur.pos[1], j.z - cur.pos[2]));
-    } else {
-      $('ring-count').textContent = 'RINGS CLEAR';
-      $('ring-dist').textContent = 'LAND ON RUNWAY';
-    }
-    $('run-timer').textContent = fmtTime(G.time + G.penalty);
-    $('style-box').textContent = 'STYLE ×' + G.style.toFixed(1);
-    $('g-score').textContent = String(G.score);
-    $('g-next').textContent = cur ? cur.name : (G.mode === 'free' ? 'Explore' : 'Runway 14');
-    $('cam-tag').textContent = G.camera === 'cockpit' ? 'COCKPIT' : 'CHASE';
-    drawCompass();
-    drawRadar();
-    if (G.camera === 'cockpit') drawPanel();
-  }
-
-  /* ---------- camera + render state ---------- */
-  function renderState(time) {
-    var j = G.jet, f = forward(j);
-    var eye, center;
-    if (G.screen === 'title') {
-      /* parked jet seen from the south end of the runway looking north:
-         jet on the strip, lake and north peaks behind it, town to the right. */
-      eye = [140, 35, 620]; center = [118, 11, 480];
-      return {
-        eye: eye, center: center, up: [0, 1, 0],
-        jetPos: [140, 11.5, 480], jetYaw: Math.PI, jetPitch: 0, jetRoll: 0,
-        rings: G.rings, time: time, afterburner: false, hideJet: false,
-      };
-    }
-    if (G.camera === 'cockpit') {
-      eye = [j.x + f[0] * 1.2, j.y + 0.9, j.z + f[2] * 1.2];
-      center = [eye[0] + f[0] * 60, eye[1] + f[1] * 60, eye[2] + f[2] * 60];
-    } else {
-      var want = [j.x - f[0] * 15, j.y - f[1] * 15 + 4.5, j.z - f[2] * 15];
-      if (G.shotMode) {
-        /* staged shots: snap the chase camera, never lerp into the frame */
-        G.camEye = [want[0], want[1], want[2]];
-      } else {
-        var k = 0.3;
-        G.camEye[0] += (want[0] - G.camEye[0]) * k;
-        G.camEye[1] += (want[1] - G.camEye[1]) * k;
-        G.camEye[2] += (want[2] - G.camEye[2]) * k;
-      }
-      eye = G.camEye;
-      center = [j.x + f[0] * 24, j.y + f[1] * 24 + 1, j.z + f[2] * 24];
-    }
-    return {
-      eye: eye, center: center, up: [0, 1, 0],
-      jetPos: [j.x, j.y, j.z], jetYaw: j.yaw, jetPitch: j.pitch, jetRoll: j.roll,
-      rings: G.rings, time: time, afterburner: G.afterburner,
-      hideJet: G.camera === 'cockpit',
-    };
-  }
-
-  /* ---------- input ---------- */
-  var Keys = { down: {} };
-
-  function onKeyDown(e) {
-    Keys.down[e.code] = true;
-    if (e.code === 'KeyM') {
-      AudioSys.setMuted(!AudioSys.isMuted());
-      $('mute-tag').hidden = !AudioSys.isMuted();
-      return;
-    }
-    if (G.screen === 'title') {
-      if (e.code === 'Digit1') { startRun('dawn'); }
-      else if (e.code === 'Digit2') { startRun('lake'); }
-      else if (e.code === 'Digit3') { startRun('free'); }
-      else if (e.code === 'Enter') { showScreen('brief'); }
-      else if (e.code === 'KeyH') { showScreen('help'); }
-    } else if (G.screen === 'brief') {
-      if (e.code === 'Enter') startRun(G.mode);
-      else if (e.code === 'Escape') quitToTitle();
-    } else if (G.screen === 'fly') {
-      if (e.code === 'KeyP') showScreen('pause');
-      else if (e.code === 'KeyV') {
-        G.camera = G.camera === 'cockpit' ? 'chase' : 'cockpit';
-        $('cockpit').hidden = G.camera !== 'cockpit';
-      } else if (e.code === 'KeyR') startRun(G.mode);
-      else if (e.code === 'Escape') quitToTitle();
-    } else if (G.screen === 'pause') {
-      if (e.code === 'KeyP' || e.code === 'Enter') showScreen('fly');
-      else if (e.code === 'KeyR') quitToTitle();
-    } else if (G.screen === 'results') {
-      if (e.code === 'KeyR') startRun(G.mode);
-      else if (e.code === 'Escape') quitToTitle();
-    } else if (G.screen === 'help') {
-      if (e.code === 'KeyH' || e.code === 'Escape' || e.code === 'Enter') showScreen(G.prevScreen === 'fly' ? 'pause' : 'title');
-    }
+Game.prototype.bindUI = function () {
+  var self = this;
+  document.querySelectorAll('[data-mode]').forEach(function (el) {
+    el.addEventListener('click', function () { self.audio.ensure(); self.startRun(el.getAttribute('data-mode')); });
+  });
+  document.getElementById('btn-fly').addEventListener('click', function () { self.beginFlight(); });
+  document.getElementById('btn-back-title').addEventListener('click', function () { self.showScreen('title'); });
+  document.getElementById('btn-resume').addEventListener('click', function () { self.togglePause(); });
+  document.getElementById('btn-quit').addEventListener('click', function () { self.showScreen('title'); });
+  document.getElementById('btn-again').addEventListener('click', function () { self.startRun(self.mode); });
+  document.getElementById('btn-results-title').addEventListener('click', function () { self.showScreen('title'); });
+  document.getElementById('btn-help').addEventListener('click', function () { self.showScreen('help'); });
+  document.getElementById('btn-help-back').addEventListener('click', function () { self.showScreen('title'); });
+  document.getElementById('btn-mute').addEventListener('click', function () {
+    self.audio.ensure();
+    var m = self.audio.toggleMute();
+    document.getElementById('btn-mute').textContent = m ? 'SOUND: OFF' : 'SOUND: ON';
+  });
+  window.addEventListener('keydown', function (e) {
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].indexOf(e.code) >= 0) e.preventDefault();
-  }
-  function onKeyUp(e) { Keys.down[e.code] = false; }
+    self.handleKey(e.code, true);
+  });
+  window.addEventListener('keyup', function (e) { self.handleKey(e.code, false); });
+};
 
-  function bindButtons() {
-    var cards = document.querySelectorAll('.mode-card');
-    for (var i = 0; i < cards.length; i++) {
-      cards[i].addEventListener('click', function () {
-        G.mode = this.getAttribute('data-mode');
-        showScreen('brief');
-      });
-    }
-    $('btn-fly').addEventListener('click', function () { startRun(G.mode); });
-    $('btn-back').addEventListener('click', quitToTitle);
-    $('btn-resume').addEventListener('click', function () { showScreen('fly'); });
-    $('btn-quit').addEventListener('click', quitToTitle);
-    $('btn-again').addEventListener('click', function () { startRun(G.mode); });
-    $('btn-title').addEventListener('click', quitToTitle);
-    $('btn-help').addEventListener('click', function () { showScreen('help'); });
-    $('btn-help-close').addEventListener('click', function () { showScreen(G.prevScreen === 'fly' ? 'pause' : 'title'); });
-  }
-
-  function init() {
-    G = newState();
-    G.rings = MODES.dawn.rings.map(function (r) {
-      return { pos: [r[0], r[1], r[2]], name: r[3], state: 'todo', dir: [0, 0, 1] };
-    });
-    document.addEventListener('keydown', onKeyDown);
-    document.addEventListener('keyup', onKeyUp);
-    bindButtons();
-    refreshBestLabels();
-    showScreen('title');
-  }
-
+// State object handed to the renderer each frame.
+Game.prototype.renderState = function () {
+  var self = this;
+  var ring = this.nextRing();
   return {
-    init: init, update: update, updateHUD: updateHUD, renderState: renderState,
-    startRun: startRun, quitToTitle: quitToTitle, showScreen: showScreen,
-    get state() { return G; },
-    get Keys() { return Keys; },
-    MODES: MODES,
+    jet: this.jet,
+    camMode: this.screen === 'title' ? 'title' : this.camMode,
+    camPos: this.camPos,
+    nextRing: ring,
+    ringVisible: function (r) {
+      // In flight show only the course rings; on the title screen show all.
+      if (self.screen === 'flight' || self.screen === 'pause') {
+        return self.rings.some(function (cr) { return cr.id === r.id; });
+      }
+      return true;
+    }
   };
-})();
+};

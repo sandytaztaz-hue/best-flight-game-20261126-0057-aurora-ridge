@@ -1,85 +1,64 @@
-/* shots.js — deterministic staged scenes for the 4 screenshots (?shot=1..4).
-   Each stage sets an exact jet pose, camera, ring state and frozen time, so a
-   render is the same every run. Shot mode never advances the simulation. */
+// shots.js — deterministic staged screenshots (?shot=1..4).
+// Written fresh from the prose brief. Each shot stages the game state, then
+// renders one frame; the driver waits for window.__shotReady.
 'use strict';
 
-var Shots = (function () {
-  function yawToward(from, to) {
-    var dx = to[0] - from[0], dz = to[2] - from[2];
-    return Math.atan2(-dx, -dz);
+function applyShot(game, n) {
+  game.shotMode = n;
+  var jet = game.jet;
+  if (n === 1) {
+    // Chase view: jet banking through a glowing ring low over the mirror lake.
+    game.startRun('dawn');
+    game.beginFlight();
+    jet.x = -95; jet.z = -60; jet.y = 52;
+    jet.heading = Math.PI; jet.pitch = 0.02; jet.roll = -0.55;
+    jet.speed = 95; jet.throttle = 0.8; jet.ab = true; jet.onGround = false;
+    game.ringIndex = 1; // next ring is ring 2, ahead over the water
+    game.rings.forEach(function (r, i) { if (i < 1) r.passed = true; });
+    game.score = 210; game.elapsed = 42; game.timeLeft = 266;
+    game.snapCamera();
+    game.setRadio(2);
+    game.updateHUD();
+  } else if (n === 2) {
+    // Cockpit view: lit panel, two rings ahead over the valley, runway far off.
+    game.startRun('dawn');
+    game.beginFlight();
+    game.camMode = 'cockpit';
+    jet.x = 40; jet.z = 90; jet.y = 58;
+    jet.heading = Math.PI; jet.pitch = 0.03; jet.roll = 0.12;
+    jet.speed = 102; jet.throttle = 0.75; jet.onGround = false;
+    game.ringIndex = 3; // rings 4 and 5 ahead
+    game.rings.forEach(function (r, i) { if (i < 3) r.passed = true; });
+    game.score = 640; game.elapsed = 96; game.timeLeft = 228;
+    game.setRadio(4);
+    game.updateHUD();
+    game.showScreen('flight');
+  } else if (n === 3) {
+    // Final approach: chase view low over the lake, lit runway filling the
+    // lower-centre frame, landing lights on, next ring fully inside frame.
+    // The jet sits just 90 m short of the threshold so the strip looms large.
+    game.startRun('dawn');
+    game.beginFlight();
+    jet.x = WORLD.RUNWAY.x - 6; jet.z = WORLD.RUNWAY.z0 - 90; jet.y = 20;
+    jet.heading = Math.PI; jet.pitch = -0.08; jet.roll = 0.02;
+    jet.speed = 78; jet.throttle = 0.45; jet.onGround = false;
+    game.ringIndex = 9; // final ring 10 sits ahead, fully in frame
+    game.rings.forEach(function (r, i) { if (i < 9) r.passed = true; });
+    game.score = 1840; game.elapsed = 218; game.timeLeft = 96;
+    game.snapCamera();
+    game.setRadio(9);
+    game.updateHUD();
+  } else if (n === 4) {
+    // Title screen: jet parked BIG on the airstrip at dawn, town + lake + peaks.
+    game.jet.reset('dawn');
+    game.jet.x = WORLD.RUNWAY.x; game.jet.z = WORLD.RUNWAY.cz + 10;
+    game.jet.y = WORLD.terrainHeight(game.jet.x, game.jet.z) + 2.2;
+    // Parked at a three-quarter angle so the title camera sees the silver
+    // fuselage side, canopy and wings — not just the tail.
+    game.jet.heading = Math.PI - 0.6; game.jet.onGround = true;
+    game.camMode = 'title';
+    game.camPos = { x: game.jet.x + 14, y: game.jet.y + 4.5, z: game.jet.z + 20 };
+    game.showScreen('title');
   }
-  function setRings(G, nextIdx, doneBefore) {
-    var rings = G.state.rings;
-    for (var i = 0; i < rings.length; i++) {
-      rings[i].state = i < nextIdx ? 'done' : (i === nextIdx ? 'next' : 'todo');
-    }
-    G.state.ringIdx = nextIdx;
-    G.state.ringTimes = [];
-    for (var j = 0; j < nextIdx; j++) G.state.ringTimes.push(18 + j * 14);
-  }
-  function pose(G, x, y, z, yaw, pitch, roll, speed) {
-    var j = G.state.jet;
-    j.x = x; j.y = y; j.z = z; j.yaw = yaw; j.pitch = pitch; j.roll = roll;
-    j.speed = speed || 58; j.fuel = 78;
-  }
-  function radio(G, speaker, text) {
-    document.getElementById('radio-speaker').textContent = speaker;
-    document.getElementById('radio-text').textContent = text;
-    document.getElementById('radio-line').hidden = false;
-    G.state.radioUntil = 999;
-  }
-
-  function stage(n) {
-    var G = Game;
-    var S = G.state;
-    S.shotMode = n;
-    if (n === 1) {
-      /* chase: banking through Pine Bend low over the mirror lake */
-      G.startRun('dawn');
-      setRings(G, 1, true);
-      var ring = WORLD.RINGS[1];
-      pose(G, -38, 58, -520, yawToward([-38, 58, -520], ring), -0.04, 0.62, 62);
-      S.camera = 'chase';
-      S.frozenTime = 8.4;
-      S.time = 32.5; S.score = 265; S.style = 1.6;
-      document.getElementById('cockpit').hidden = true;
-      radio(G, 'TOWER', 'Ring two, left over the pines — you are looking good. Keep it smooth.');
-    } else if (n === 2) {
-      /* cockpit: lit panel, two rings ahead down the valley axis, runway lights far off.
-         Jet high over the lake centre, due south, so the rings sit in open sky. */
-      G.startRun('dawn');
-      setRings(G, 2, true);
-      pose(G, 0, 95, -420, yawToward([0, 95, -420], WORLD.RINGS[2]), 0.02, 0.08, 58);
-      S.camera = 'cockpit';
-      S.frozenTime = 12.6;
-      S.time = 44.6; S.score = 390; S.style = 1.4;
-      document.getElementById('cockpit').hidden = false;
-      radio(G, 'PAK IDRUS', 'The pines on the west ridge are older than the airstrip. Fly gentle past them.');
-    } else if (n === 3) {
-      /* chase low over the lake on final: lit runway + town ahead */
-      G.startRun('dawn');
-      setRings(G, 10, true); /* all rings done */
-      S.ringIdx = 10;
-      pose(G, 140, 34, -80, Math.PI, -0.08, 0.05, 52);
-      S.camera = 'chase';
-      S.frozenTime = 21.2;
-      S.time = 198.4; S.score = 1480; S.style = 1.7;
-      document.getElementById('cockpit').hidden = true;
-      radio(G, 'TOWER', 'Final gate behind you. Slow her down, centreline, lights are on for you.');
-    } else if (n === 4) {
-      /* title: jet parked on the airstrip at dawn */
-      S.frozenTime = 4.8;
-      S.time = 0;
-      G.showScreen('title');
-      document.getElementById('cockpit').hidden = true;
-    }
-    if (n === 1 || n === 2 || n === 3) {
-      G.updateHUD();
-      G.showScreen('fly');
-      document.getElementById('cockpit').hidden = S.camera !== 'cockpit';
-    }
-    return S.frozenTime;
-  }
-
-  return { stage: stage };
-})();
+  window.__shotReady = true;
+}

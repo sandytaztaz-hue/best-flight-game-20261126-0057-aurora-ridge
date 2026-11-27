@@ -3,124 +3,102 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="AURORA RIDGE — Dawn Valley Ring Run: ten glowing rings over a mirror lake at dawn, then land on the lit strip. A photoreal alpine flight game.">
 <title>AURORA RIDGE — Dawn Valley Ring Run</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="stage">
+  <canvas id="sky" width="1280" height="720"></canvas>
   <canvas id="gl" width="1280" height="720"></canvas>
-  <canvas id="fb" width="1280" height="720" hidden></canvas>
+  <div id="hud"></div>
 
-  <!-- ============ HUD (always lit, DOM overlay) ============ -->
-  <div id="hud" hidden>
-    <div id="compass-wrap"><canvas id="compass" width="640" height="44"></canvas></div>
-    <div id="hud-title">AURORA RIDGE &nbsp;·&nbsp; <span id="hud-mode">DAWN RUN</span></div>
-
-    <div id="hud-left">
-      <canvas id="radar" width="220" height="170"></canvas>
-      <div class="gauge-row"><span class="g-label">ALT</span><span class="g-value" id="g-alt">0 FT</span></div>
-      <div class="gauge-row"><span class="g-label">SPD</span><span class="g-value" id="g-spd">0 KT</span></div>
-      <div class="gauge-row"><span class="g-label">V/S</span><span class="g-value" id="g-vs">0 FPM</span></div>
-      <div class="gauge-row"><span class="g-label">HDG</span><span class="g-value" id="g-hdg">000°</span></div>
-      <div class="bar-row"><span class="g-label">THR</span><div class="bar"><div id="bar-thr" class="bar-fill thr"></div></div><span class="g-value" id="g-thr">0%</span></div>
-      <div class="bar-row"><span class="g-label">AB</span><div class="bar"><div id="bar-ab" class="bar-fill ab"></div></div><span class="g-value" id="g-ab">OFF</span></div>
-      <div class="bar-row"><span class="g-label">FUEL</span><div class="bar"><div id="bar-fuel" class="bar-fill fuel"></div></div><span class="g-value" id="g-fuel">100%</span></div>
-      <div class="gauge-row"><span class="g-label">WIND</span><span class="g-value" id="g-wind">6 KT E</span></div>
-    </div>
-
-    <div id="hud-right">
-      <div id="ring-box"><span id="ring-count">RING 1/10</span><span id="ring-dist">0.42 KM</span></div>
-      <div id="timer-box"><span id="run-timer">00:00.0</span><span id="style-box">STYLE ×1.0</span></div>
-      <div id="score-box"><span class="g-label">SCORE</span><span id="g-score">0</span></div>
-      <div id="obj-box"><span class="g-label">NEXT</span><span id="g-next">Lake Gate</span></div>
-    </div>
-
-    <div id="radio-line" hidden><span id="radio-speaker">TOWER</span><span id="radio-text"></span></div>
-    <div id="center-msg" hidden></div>
-    <div id="cam-tag">CHASE</div>
-  </div>
-
-  <!-- cockpit frame + instrument panel (cockpit view only) -->
-  <div id="cockpit" hidden>
-    <div id="canopy-top"></div>
-    <div id="canopy-left"></div>
-    <div id="canopy-right"></div>
-    <div id="panel"><canvas id="panel-gauges" width="1280" height="118"></canvas></div>
-  </div>
-
-  <!-- ============ Screens ============ -->
   <div id="screen-title" class="screen">
-    <div class="title-inner">
-      <div class="title-kicker">FIRST LIGHT OVER THE MIRROR LAKE</div>
+    <div class="title-card">
+      <div class="kicker">BEST FLIGHT GAME · DAWN ALPINE VALLEY</div>
       <h1>AURORA RIDGE</h1>
-      <div class="title-sub">Dawn Valley Ring Run — Ten Rings Over the Mirror Lake</div>
-      <div class="title-pilot">Pilot <b>Rani “Dawn” Kusuma</b> · Aurora Ridge Airstrip · 05:40 dawn</div>
-      <div class="mode-cards">
-        <button class="mode-card" data-mode="dawn"><span class="mode-num">1</span><span class="mode-name">DAWN RUN</span><span class="mode-desc">The full course — 10 glowing rings through the valley, then land on the lit runway.</span><span class="mode-best" id="best-dawn">BEST —</span></button>
-        <button class="mode-card" data-mode="lake"><span class="mode-num">2</span><span class="mode-name">LAKE CIRCUIT</span><span class="mode-desc">A short 5-ring loop low over the mirror lake. Fast, smooth, pure water.</span><span class="mode-best" id="best-lake">BEST —</span></button>
-        <button class="mode-card" data-mode="free"><span class="mode-num">3</span><span class="mode-name">FREE FLIGHT</span><span class="mode-desc">No timer, no rings. Explore the valley, the pines and the peaks at first light.</span><span class="mode-best" id="best-free">BEST —</span></button>
+      <div class="subtitle">Dawn Valley Ring Run — Ten Rings Over the Mirror Lake</div>
+      <p class="tagline">Pilot Rani “Dawn” Kusuma flies the first light over the mirror lake.
+        Ten glowing rings, one lit strip, no enemies — just the valley, the wind, and a clean landing.</p>
+      <div class="mode-list">
+        <button class="mode-card" data-mode="dawn"><span class="mode-key">1</span><span class="mode-name">DAWN RUN</span><span class="mode-sub">10 rings · 5:00 · the full course</span></button>
+        <button class="mode-card" data-mode="circuit"><span class="mode-key">2</span><span class="mode-name">LAKE CIRCUIT</span><span class="mode-sub">5 rings · 3:00 · low over the water</span></button>
+        <button class="mode-card" data-mode="free"><span class="mode-key">3</span><span class="mode-name">FREE FLIGHT</span><span class="mode-sub">No timer · explore the valley</span></button>
       </div>
+      <div id="title-best">BEST — DAWN RUN — · LAKE CIRCUIT — · FREE FLIGHT —</div>
       <div class="title-foot">
-        <span>ARROWS / WASD steer · SHIFT afterburner · V camera · P pause · M mute · H help</span>
-        <button id="btn-help" class="mini-btn">HELP (H)</button>
+        <button id="btn-help" class="btn">HELP [H]</button>
+        <button id="btn-mute" class="btn">SOUND: ON</button>
+        <span class="hint">Arrows / WASD steer · Shift afterburner · V camera · P pause</span>
       </div>
     </div>
   </div>
 
-  <div id="screen-brief" class="screen" hidden>
-    <div class="brief-inner">
-      <h2 id="brief-title">DAWN RUN — BRIEFING</h2>
-      <canvas id="brief-map" width="560" height="300"></canvas>
-      <div id="brief-text"></div>
-      <div class="brief-foot">
-        <button id="btn-fly" class="big-btn">FLY — ENTER</button>
-        <button id="btn-back" class="mini-btn">BACK — ESC</button>
+  <div id="screen-briefing" class="screen" style="display:none">
+    <div class="panel-card">
+      <div class="kicker">FLIGHT BRIEFING</div>
+      <h2 id="brief-title">DAWN RUN</h2>
+      <p id="brief-desc"></p>
+      <canvas id="route-map" width="520" height="300"></canvas>
+      <p id="brief-meta" class="meta"></p>
+      <p class="meta">Tower will call each ring. Pak Idrus is on the radio with valley stories.
+        Gentle banks build your style multiplier; a clean centreline landing ends the run.</p>
+      <div class="row">
+        <button id="btn-fly" class="btn big">FLY [ENTER]</button>
+        <button id="btn-back-title" class="btn">BACK</button>
       </div>
     </div>
   </div>
 
-  <div id="screen-pause" class="screen" hidden>
-    <div class="pause-inner">
+  <div id="screen-pause" class="screen" style="display:none">
+    <div class="panel-card small">
       <h2>PAUSED</h2>
-      <div class="pause-sub">The valley waits. The dawn holds still.</div>
-      <button id="btn-resume" class="big-btn">RESUME — P</button>
-      <button id="btn-quit" class="mini-btn">QUIT TO TITLE — R</button>
-    </div>
-  </div>
-
-  <div id="screen-results" class="screen" hidden>
-    <div class="results-inner">
-      <h2 id="res-head">RUN COMPLETE</h2>
-      <div id="res-grade">A</div>
-      <div id="res-lines"></div>
-      <canvas id="res-chart" width="560" height="150"></canvas>
-      <div class="results-foot">
-        <button id="btn-again" class="big-btn">FLY AGAIN — R</button>
-        <button id="btn-title" class="mini-btn">TITLE — ESC</button>
+      <p class="meta">The valley waits. The lake stays still.</p>
+      <div class="row">
+        <button id="btn-resume" class="btn big">RESUME [P]</button>
+        <button id="btn-quit" class="btn">QUIT TO TITLE</button>
       </div>
     </div>
   </div>
 
-  <div id="screen-help" class="screen" hidden>
-    <div class="help-inner">
-      <h2>HOW TO FLY</h2>
-      <table id="help-table">
-        <tr><td>↑ / W</td><td>Pitch down (nose down)</td><td>↓ / S</td><td>Pitch up</td></tr>
-        <tr><td>← / A</td><td>Bank left</td><td>→ / D</td><td>Bank right</td></tr>
-        <tr><td>SHIFT</td><td>Afterburner (burns fuel)</td><td>V</td><td>Cockpit / chase camera</td></tr>
-        <tr><td>P</td><td>Pause</td><td>M</td><td>Mute sound</td></tr>
-        <tr><td>R</td><td>Restart run</td><td>ENTER</td><td>Confirm</td></tr>
-        <tr><td>1 / 2 / 3</td><td>Pick a run mode on the title screen</td><td>ESC</td><td>Back to title</td></tr>
-      </table>
-      <div class="help-note">Fly through the glowing rings. Smooth, gentle flying builds your style multiplier. Land on the runway centreline to finish — slow, level, on the lights.</div>
-      <button id="btn-help-close" class="big-btn">CLOSE — H</button>
+  <div id="screen-results" class="screen" style="display:none">
+    <div class="panel-card">
+      <div class="kicker">RUN COMPLETE</div>
+      <div id="res-grade">A</div>
+      <h2 id="res-title">LANDED CLEAN ON THE STRIP</h2>
+      <p id="res-mode" class="meta"></p>
+      <div id="res-rows"></div>
+      <div class="chart-title">PER-RING TIME</div>
+      <div id="res-chart"></div>
+      <p id="res-best" class="meta"></p>
+      <div class="row">
+        <button id="btn-again" class="btn big">FLY AGAIN [R]</button>
+        <button id="btn-results-title" class="btn">TITLE</button>
+      </div>
     </div>
   </div>
 
-  <div id="fallback-note" hidden>3D view unavailable — flying the valley in 2D. All flight systems work.</div>
-  <div id="mute-tag" hidden>MUTED</div>
+  <div id="screen-help" class="screen" style="display:none">
+    <div class="panel-card small">
+      <div class="kicker">HOW TO FLY</div>
+      <h2>CONTROLS</h2>
+      <div class="help-rows">
+        <div><span>Arrow keys / WASD</span><span>Steer — bank and climb</span></div>
+        <div><span>Q / E</span><span>Throttle down / up</span></div>
+        <div><span>Shift</span><span>Afterburner (uses fuel)</span></div>
+        <div><span>V</span><span>Toggle cockpit / chase camera</span></div>
+        <div><span>P</span><span>Pause</span></div>
+        <div><span>M</span><span>Mute sound</span></div>
+        <div><span>R</span><span>Restart run</span></div>
+        <div><span>Enter</span><span>Confirm / fly</span></div>
+        <div><span>1 / 2 / 3</span><span>Pick a run mode on the title screen</span></div>
+      </div>
+      <p class="meta">Fly through all ten rings, then land on the lit runway centreline.
+        Rings give points and +8 seconds; a missed ring costs 10 seconds. Gentle flying builds the style multiplier.</p>
+      <div class="row"><button id="btn-help-back" class="btn big">BACK</button></div>
+    </div>
+  </div>
 </div>
-
 <script src="src/util.js"></script>
 <script src="src/world.js"></script>
 <script src="src/jet.js"></script>
